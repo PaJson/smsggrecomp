@@ -19,4 +19,12 @@ if(MSVC)
     target_compile_options(SmsRecomp PRIVATE /W3)
 else()
     target_compile_options(SmsRecomp PRIVATE -Wall -Wextra)
+    # Reproducible, path-free binary: __FILE__ strings (tomlc99's error locations) without the builder's
+    # checkout / build folders (a later map wins), and no PE link time stamp.
+    target_compile_options(SmsRecomp PRIVATE
+        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=recompiler/"
+        "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}/=build/")
+endif()
+if(MINGW)
+    target_link_options(SmsRecomp PRIVATE "-Wl,--no-insert-timestamp")
 endif()

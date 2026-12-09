@@ -12,6 +12,19 @@ endif()
 
 set(SMSGG_ENGINE_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
 
+# Reproducible, path-free binaries (a release kit's libraries and exes ship to players): __FILE__
+# strings without the builder's folders (a later map wins, so the engine and the build tree override
+# the including project's map) and no PE link time stamp.
+get_filename_component(_smsgg_engine_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=./"
+        "-ffile-prefix-map=${_smsgg_engine_root}/=smsggrecomp/"
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}/=build/")
+endif()
+if(MINGW)
+    add_link_options("-Wl,--no-insert-timestamp")
+endif()
+
 option(SMSGG_REGENERATE "Regenerate native code from the verified ROM" ON)
 option(SMSGG_ENABLE_SDL "Build the interactive SDL2 host" ON)
 option(SMSGG_ENABLE_GPU "Enable faithful GPU internal resolution" ON)

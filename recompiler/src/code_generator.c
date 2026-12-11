@@ -138,7 +138,7 @@ static void emit_push_tag(FILE *o, uint16_t a){
     for (int i=0;i<G_NAMB;i++) if (G_AMB_PUSH[i]==a) fprintf(o,"    _ccsp_%04X = s->sp;   /* path-dependent push (see G_AMB_PUSH) */\n", G_AMB_JP[i]);
 }
 static const GameConfig *G_CFG;  /* for [insn_hooks] */
-static int G_IH_USED[64];        /* [insn_hooks] entry -> times emitted */
+static int G_IH_USED[GC_MAX_IH];        /* [insn_hooks] entry -> times emitted */
 /* Index of the [insn_hooks] entry at `a` for a function of bank `fbank`, or -1. */
 static int insn_hook_at(uint16_t a, int fbank){
     if (!G_CFG) return -1;
@@ -999,7 +999,7 @@ static void emit_function(FILE *o, const SmsRom *rom, const FuncEntry *fe,
         {   int h = insn_hook_at(a, fe->bank);
             if (h >= 0){
                 uint16_t rs = G_CFG->ih_resume[h];
-                if (h < 64) G_IH_USED[h]++;
+                if (h < GC_MAX_IH) G_IH_USED[h]++;
                 /* hook result: 0 = run the original instruction, 1 = continue at `resume`,
                    2 = return from this function now (the hook did the RET itself, e.g. it ran a
                    driver whose RET popped this function's return address) */
@@ -1202,7 +1202,7 @@ void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg, const
     fclose(o);
     /* a hook address that is no instruction start of any recompiled function (e.g. the middle of an
        instruction) would silently do nothing */
-    for (int h=0; h<cfg->ih_n && h<64; h++)
+    for (int h=0; h<cfg->ih_n && h<GC_MAX_IH; h++)
         if (!G_IH_USED[h]) fprintf(stderr,"[cg_emit] ERROR: [insn_hooks] %s at 0x%04X is not an instruction of any recompiled function - hook NOT applied\n", cfg->ih_func[h], cfg->ih_addr[h]);
 
     snprintf(path,sizeof path,"%s/%s_dispatch.c", out_dir, pfx);

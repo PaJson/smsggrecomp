@@ -171,7 +171,11 @@ int main(int argc, char **argv){
             if (off==SIZE_MAX || off+1 >= rom.size) continue;
             uint16_t target = (uint16_t)(rom_read_offset(&rom, off) |
                                          (rom_read_offset(&rom, off+1) << 8));
-            funclist_add(&fl, target, bank, NULL, FUNC_SRC_TABLE, true);
+            /* A table in slot 2 may also point into slots 0 / 1 (Golden Axe Warrior's room
+             * scripts $B762: bank 2 code plus shared helpers at $5D4C ...): those targets
+             * are not part of the table's bank. */
+            int tbank = (bank >= 0 && taddr >= 0x8000 && target < 0x8000) ? -1 : bank;
+            funclist_add(&fl, target, tbank, NULL, FUNC_SRC_TABLE, true);
             jt_added++;
         }
     }

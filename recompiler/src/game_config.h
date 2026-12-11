@@ -9,6 +9,8 @@
 #include "rom_parser.h"
 
 #define GC_MAX_FUNCS 8192
+#define GC_MAX_JT    256      /* [jump_tables] entries (more = a load error) */
+#define GC_MAX_IH    128      /* [insn_hooks] entries (more = a load error) */
 #define GC_ADDR_UNSET 0xFFFFFFFFu
 
 typedef struct {
@@ -40,10 +42,10 @@ typedef struct {
      * an array of 16-bit LE pointer tables read straight from ROM. Parallel
      * arrays addr/bank/count (bank = the bank mapped into the table's slot, and
      * the bank its targets run under; -1 = fixed). */
-    uint16_t    jt_addr[64];
-    int         jt_bank[64];
-    int         jt_count[64];
-    int         jt_page[64];      /* -1 = 16-bit pointer table; else byte table, target = (page<<8)|byte */
+    uint16_t    jt_addr[GC_MAX_JT];
+    int         jt_bank[GC_MAX_JT];
+    int         jt_count[GC_MAX_JT];
+    int         jt_page[GC_MAX_JT];      /* -1 = 16-bit pointer table; else byte table, target = (page<<8)|byte */
     int         jt_n;
 
     /* [insn_hooks] - per-game C hooks at single instructions (the recompiled equivalent of a ROM
@@ -51,10 +53,10 @@ typedef struct {
      * reaches `addr`, `int func(void)` runs first; if it returns nonzero, execution continues at
      * `resume` (the original instructions in between are skipped), else the original instruction
      * runs. The hook reads/writes the Z80 state (g_z80) and memory itself. */
-    uint16_t    ih_addr[64];
-    uint16_t    ih_resume[64];
-    int         ih_bank[64];
-    char        ih_func[64][64];
+    uint16_t    ih_addr[GC_MAX_IH];
+    uint16_t    ih_resume[GC_MAX_IH];
+    int         ih_bank[GC_MAX_IH];
+    char        ih_func[GC_MAX_IH][64];
     int         ih_n;
 } GameConfig;
 

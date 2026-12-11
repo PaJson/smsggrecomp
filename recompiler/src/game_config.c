@@ -18,6 +18,7 @@ static void load_int_array(toml_table_t *tab, const char *key,
     toml_array_t *arr = toml_array_in(tab, key);
     if (!arr) return;
     int n = toml_array_nelem(arr);
+    if (n > cap) fprintf(stderr,"[cfg] [functions] %s has %d entries, only the first %d are used\n", key, n, cap);
     for (int i=0;i<n && *count<cap;i++){
         toml_datum_t d = toml_int_at(arr, i);
         if (d.ok) out[(*count)++] = (uint16_t)d.u.i;
@@ -78,7 +79,8 @@ bool game_config_load(const char *path, GameConfig *out){
         toml_array_t *ca = toml_array_in(jt, "count");
         toml_array_t *pa = toml_array_in(jt, "page");
         int n = aa ? toml_array_nelem(aa) : 0;
-        for (int i=0;i<n && out->jt_n<64;i++){
+        if (n > GC_MAX_JT){ fprintf(stderr,"[cfg] [jump_tables] has %d entries, the limit is %d (GC_MAX_JT)\n", n, GC_MAX_JT); toml_free(root); return false; }
+        for (int i=0;i<n && out->jt_n<GC_MAX_JT;i++){
             toml_datum_t da = toml_int_at(aa, i);
             if (!da.ok) continue;
             int k = out->jt_n++;
@@ -99,7 +101,8 @@ bool game_config_load(const char *path, GameConfig *out){
         toml_array_t *ra = toml_array_in(ih, "resume");
         toml_array_t *ba = toml_array_in(ih, "bank");
         int n = aa ? toml_array_nelem(aa) : 0;
-        for (int i=0;i<n && out->ih_n<64;i++){
+        if (n > GC_MAX_IH){ fprintf(stderr,"[cfg] [insn_hooks] has %d entries, the limit is %d (GC_MAX_IH)\n", n, GC_MAX_IH); toml_free(root); return false; }
+        for (int i=0;i<n && out->ih_n<GC_MAX_IH;i++){
             toml_datum_t da = toml_int_at(aa, i);
             toml_datum_t df = fa ? toml_string_at(fa, i) : (toml_datum_t){0};
             toml_datum_t dr = ra ? toml_int_at(ra, i) : (toml_datum_t){0};

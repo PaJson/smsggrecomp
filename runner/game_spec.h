@@ -33,6 +33,11 @@ typedef struct GameSpec {
     /* optional dispatch override: handle/normalise a target before miss-log;
      * return non-zero if it consumed the address. */
     int  (*dispatch_override)(uint16_t addr);
+
+    /* [sound] fm_unit = true: an FM sound unit is plugged in from power-on and the ROM decides by its own
+     * $F2 writes whether to use it (detection reads back, bit 0 = FM on, bit 1 = PSG mute). Default 0:
+     * no unit (see ym2413.h; a game hook may still call fm_set_attached). */
+    int  fm_unit;
 } GameSpec;
 
 extern const GameSpec g_game_spec;

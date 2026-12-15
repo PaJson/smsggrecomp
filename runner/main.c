@@ -16,6 +16,7 @@ extern void sms_write8(uint16_t addr, uint8_t val);
 #ifdef SMSGG_HAVE_GAME_LAYOUT
 #include "game_spec.h"
 #include "art.h"
+#include "audio/ym2413.h"
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -485,6 +486,7 @@ int main(int argc, char **argv){
 
     glue_init(is_gg, frames);
 #ifdef SMSGG_HAVE_GAME_LAYOUT
+    if (g_game_spec.fm_unit) fm_set_attached(1);                  /* [sound] fm_unit: before the boot code looks for it */
     if (g_game_spec.on_post_reset) g_game_spec.on_post_reset();   /* per-game hook: ROM loaded, CPU reset */
 #endif
     if (route){

@@ -1166,6 +1166,7 @@ static void write_layout(const char *path, const char *pfx, const GameConfig *cf
     if (cfg->hook_on_post_reset[0]) fprintf(l," .on_post_reset=%s,\n", cfg->hook_on_post_reset);
     if (cfg->hook_on_frame_pre[0])  fprintf(l," .on_frame_pre=%s,\n", cfg->hook_on_frame_pre);
     if (cfg->hook_on_frame_post[0]) fprintf(l," .on_frame_post=%s,\n", cfg->hook_on_frame_post);
+    if (cfg->fm_unit) fprintf(l," .fm_unit=1,\n");
     fprintf(l,"};\n#endif\n");
     fclose(l);
 }

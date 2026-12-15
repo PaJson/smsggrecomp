@@ -64,6 +64,9 @@ bool game_config_load(const char *path, GameConfig *out){
         d = toml_string_in(hk,"on_frame_post"); if (d.ok){ copy_str(out->hook_on_frame_post,sizeof(out->hook_on_frame_post),d.u.s); free(d.u.s); }
     }
 
+    toml_table_t *sn = toml_table_in(root, "sound");
+    if (sn){ toml_datum_t d = toml_bool_in(sn,"fm_unit"); if (d.ok) out->fm_unit = d.u.b; }
+
     toml_table_t *mp = toml_table_in(root, "mapper");
     if (mp){ toml_datum_t d = toml_string_in(mp,"kind"); if (d.ok){ copy_str(out->mapper_kind,sizeof(out->mapper_kind),d.u.s); free(d.u.s); } }
 

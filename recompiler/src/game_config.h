@@ -21,6 +21,7 @@ typedef struct {
     bool        have_crc;
     uint32_t    crc32;
     char        mapper_kind[16];
+    int         crc_mask_bank;      /* [game] crc_mask_bank: a 16 KB bank the ROM check ignores (-1 = none) */
     bool        fm_unit;            /* [sound] fm_unit: FM unit attached at power-on (the ROM drives it via $F2) */
 
     /* [hooks] - names of per-game C functions (defined in the game dir) wired into

@@ -27,6 +27,7 @@ static void load_int_array(toml_table_t *tab, const char *key,
 
 bool game_config_load(const char *path, GameConfig *out){
     memset(out, 0, sizeof(*out));
+    out->crc_mask_bank = -1;
     out->game_mode_addr = out->vblank_count_addr = out->player_object_addr = GC_ADDR_UNSET;
     copy_str(out->mapper_kind, sizeof(out->mapper_kind), "sega");
     out->platform = SMS_PLATFORM_SMS;
@@ -45,6 +46,7 @@ bool game_config_load(const char *path, GameConfig *out){
         d = toml_string_in(game,"display_name");  if (d.ok){ copy_str(out->display_name,sizeof(out->display_name),d.u.s); free(d.u.s); }
         d = toml_string_in(game,"rom");         if (d.ok){ copy_str(out->rom_path,sizeof(out->rom_path),d.u.s); free(d.u.s); }
         d = toml_string_in(game,"platform");      if (d.ok){ out->platform = (strcmp(d.u.s,"gg")==0)?SMS_PLATFORM_GG:SMS_PLATFORM_SMS; free(d.u.s); }
+        d = toml_int_in(game,"crc_mask_bank");    if (d.ok) out->crc_mask_bank=(int)d.u.i;
         d = toml_int_in(game,"crc32");            if (d.ok){ out->have_crc=true; out->crc32=(uint32_t)d.u.i; }
     }
 

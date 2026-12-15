@@ -1437,7 +1437,17 @@ bool glue_load_rom(const char *path){
     }
     crc = ~crc;
 #ifdef SMSGG_HAVE_GAME_LAYOUT
-    if (crc != g_game_spec.expected_rom_crc32 ||
+    bool crc_ok = crc == g_game_spec.expected_rom_crc32;
+    if (!crc_ok && g_game_spec.crc_mask_bank_plus1 && (size_t)g_game_spec.crc_mask_bank_plus1 * 0x4000 <= got){
+        uint32_t c = 0xFFFFFFFFu;                  /* the masked bank filled with $FF, as when the CRC was made */
+        for (size_t i=0; i<got; ++i){
+            uint8_t v = (i / 0x4000 == (size_t)(g_game_spec.crc_mask_bank_plus1 - 1)) ? 0xFF : loaded[i];
+            c ^= v;
+            for (int b=0; b<8; ++b) c = (c>>1) ^ (0xEDB88320u & (0u-(c&1u)));
+        }
+        crc_ok = ~c == g_game_spec.expected_rom_crc32_masked;
+    }
+    if (!crc_ok ||
         got != g_game_spec.expected_rom_size){
         fprintf(stderr, "[runner] ROM does not match this generated build (expected %08X, %u bytes)\n",
                 g_game_spec.expected_rom_crc32, g_game_spec.expected_rom_size);

@@ -38,6 +38,12 @@ typedef struct GameSpec {
      * $F2 writes whether to use it (detection reads back, bit 0 = FM on, bit 1 = PSG mute). Default 0:
      * no unit (see ym2413.h; a game hook may still call fm_set_attached). */
     int  fm_unit;
+
+    /* [game] crc_mask_bank = N: a ROM that differs from the generated one only in 16 KB bank N is accepted
+     * (the CRC32 is also taken with that bank filled with $FF): a ROM patch with an optional import (Phantasy
+     * Star Plus: the Japanese sound driver, which another ROM supplies). 0 = none, else bank + 1. */
+    uint8_t  crc_mask_bank_plus1;
+    uint32_t expected_rom_crc32_masked;
 } GameSpec;
 
 extern const GameSpec g_game_spec;

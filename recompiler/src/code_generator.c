@@ -1167,6 +1167,15 @@ static void write_layout(const char *path, const char *pfx, const GameConfig *cf
     if (cfg->hook_on_frame_pre[0])  fprintf(l," .on_frame_pre=%s,\n", cfg->hook_on_frame_pre);
     if (cfg->hook_on_frame_post[0]) fprintf(l," .on_frame_post=%s,\n", cfg->hook_on_frame_post);
     if (cfg->fm_unit) fprintf(l," .fm_unit=1,\n");
+    if (cfg->crc_mask_bank >= 0 && (size_t)(cfg->crc_mask_bank + 1) * 0x4000 <= rom->size){
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < rom->size; ++i){
+            uint8_t v = (i / 0x4000 == (size_t)cfg->crc_mask_bank) ? 0xFF : rom->data[i];
+            c ^= v;
+            for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+        }
+        fprintf(l," .crc_mask_bank_plus1=%d, .expected_rom_crc32_masked=0x%08Xu,\n", cfg->crc_mask_bank + 1, ~c);
+    }
     fprintf(l,"};\n#endif\n");
     fclose(l);
 }

@@ -1,17 +1,17 @@
 #!/bin/sh
 # Build and run every engine self-test.
 #   sh tests/run_selftests.sh [<out dir>]      (from the engine root; default out dir: build_selftest/)
-# Needs MSYS2 mingw64 gcc + SDL2 (the GPU / presenter tests open a hidden window and need OpenGL 3.3).
+# Needs MSYS2 ucrt64 gcc + SDL2 (the GPU / presenter tests open a hidden window and need OpenGL 3.3).
 # Exit code = number of failed tests.
 set -u
 cd "$(dirname "$0")/.." || exit 99
-PATH=/c/msys64/mingw64/bin:$PATH
+PATH=/c/msys64/ucrt64/bin:$PATH
 OUT=${1:-build_selftest}
 mkdir -p "$OUT/gen" || exit 99
-cp -f /c/msys64/mingw64/bin/SDL2.dll "$OUT/" 2>/dev/null
+cp -f /c/msys64/ucrt64/bin/SDL2.dll "$OUT/" 2>/dev/null
 R=recompiler/src
 RUN="-I runner -I runner/include"
-SDL="-IC:/msys64/mingw64/include/SDL2"
+SDL="-IC:/msys64/ucrt64/include/SDL2"
 RUNNER="runner/glue.c runner/coverage_route.c runner/hud.c runner/art.c runner/safe_file.c runner/video/sms_vdp.c \
 runner/audio/sn76489.c runner/audio/ym2413.c runner/audio/emu2413.c runner/external/superzazu/z80.c"
 CC="gcc -O1 -std=c11"

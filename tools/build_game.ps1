@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$ProjectRoot,
     [string]$Rom='',
     [string]$Build='build',
-    [string]$Sdl='C:\msys64\mingw64',
+    [string]$Sdl='C:\msys64\ucrt64',
     [switch]$SkipRegenerate,
     [ValidateSet('O1','O2','O3')][string]$Optimization='O2',
     [switch]$PortableDisplay,

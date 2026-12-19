@@ -9,7 +9,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$ProjectRoot,
     [string]$Build='build',
-    [string]$Sdl='C:\msys64\mingw64',
+    [string]$Sdl='C:\msys64\ucrt64',
     [string]$OutDir='',
     [switch]$StageOnly
 )

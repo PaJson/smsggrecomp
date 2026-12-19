@@ -258,7 +258,7 @@ void hud_layers_clear(void){ s_nlayers = 0; }
  * The menu is a vertical list (RESUME, the pages, QUIT GAME) with the highlighted page in a box to its
  * right. A page is an option page or a drawn page; page 0 = GAMEPLAY (hud_set_options). "Inside" =
  * the keys belong to the page. A map page takes the whole screen while inside. */
-#define MAX_PAGES 12
+#define MAX_PAGES 16
 typedef struct {
     const char      *name;
     const HudOption *opts; int nopts; int sel;     /* option page */
@@ -282,6 +282,14 @@ void hud_set_title(const char *t){ s_title = t ? t : "SETTINGS"; }
 void hud_set_options(const HudOption *o, int n){
     for (int i = 0; i < s_npages; i++) if (!strcmp(s_pages[i].name, "GAMEPLAY")){
         s_pages[i].opts = o; s_pages[i].nopts = n; if (s_pages[i].sel >= n) s_pages[i].sel = 0;
+    }
+}
+/* the first option page (it starts as "GAMEPLAY"): a game that groups its options on several pages gives it a name
+ * of its own (and keeps calling this with the same name; it also finds the page by its old name) */
+void hud_set_options_page(const char *name, const HudOption *o, int n){
+    for (int i = 0; i < s_npages; i++) if (!strcmp(s_pages[i].name, name) || !strcmp(s_pages[i].name, "GAMEPLAY")){
+        s_pages[i].name = name; s_pages[i].opts = o; s_pages[i].nopts = n; if (s_pages[i].sel >= n) s_pages[i].sel = 0;
+        return;
     }
 }
 void hud_set_on_close(void (*f)(void)){ s_on_close = f; }

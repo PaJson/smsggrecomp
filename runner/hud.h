@@ -32,6 +32,7 @@ typedef struct {
 /* Registration (call once, e.g. from on_post_reset). The arrays must stay valid. */
 void hud_set_title(const char *title);                     /* shown on RESUME (up to " - ") */
 void hud_set_options(const HudOption *opts, int n);        /* the GAMEPLAY page */
+void hud_set_options_page(const char *name, const HudOption *opts, int n);   /* the same page under another name */
 /* Called when the menu closes (e.g. to save the settings file). */
 void hud_set_on_close(void (*on_close)(void));
 

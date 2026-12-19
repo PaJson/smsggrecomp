@@ -16,7 +16,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Build,
     [switch]$Configure,
-    [string]$Cmake = 'C:\msys64\mingw64\bin\cmake.exe'
+    [string]$Cmake = 'C:\msys64\ucrt64\bin\cmake.exe'
 )
 $ErrorActionPreference = 'Stop'
 $here = [IO.Path]::GetFullPath($Build).TrimEnd('\', '/')

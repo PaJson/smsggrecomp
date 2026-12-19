@@ -1,7 +1,7 @@
 # Build smsref — headless Genesis Plus GX SMS/GG reference oracle.
 # GPGX source is an EXTERNAL clone (not in the engine repo; oracle-only, never
 # shipped). See README.md. Run via the PowerShell tool.
-$env:Path = "C:\msys64\mingw64\bin;$env:Path"
+$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
 $H = $PSScriptRoot
 $G = "F:\Projects\smsggrecomp\smsref-ext\genesis-plus-gx\core"   # external GPGX clone
 if (-not (Test-Path "$G\system.c")) { "ERROR: GPGX not found at $G (see README.md)"; exit 1 }

@@ -34,7 +34,11 @@ is a hard `cg_fail` abort, PRINCIPLES #12). Built on the verified `z80_ops.h`
 semantic core. Per `SmsRecomp.exe --game …` it emits into the game's
 `generated/`:
 
-- `<prefix>_full.c` — one C function per (bank,addr) entry; intra-function
+- `<prefix>_full_00.c` .. `_15.c` — one C function per (bank,addr) entry,
+  split into `SMS_FULL_PARTS` (16) files of about equal size so a build
+  compiles them at the same time (whole functions in table order; a config
+  made by hand with `full_parts` 0 gets one `<prefix>_full.c`, as the
+  self-tests do); intra-function
   jumps → `goto L_<addr>`, tail jumps → `callee(); return;`, CALL pushes the
   Z80 return address + C-calls (RET pops + `return;`, so `s->sp` stays the
   authentic Z80 SP), computed/unknown transfers → `call_by_address()`, HALT →

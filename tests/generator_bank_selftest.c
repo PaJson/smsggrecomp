@@ -2,7 +2,10 @@
  * sources to emit a synthetic ROM; then compile this file without that define
  * alongside bankfixture_full.c and bankfixture_dispatch.c and run it.
  * Executing an address in an uncompiled bank must use the miss path, even
- * when that address has exactly one compiled variant in another bank. */
+ * when that address has exactly one compiled variant in another bank.
+ * The same functions are also emitted as bankparts_full_00.c .. (the
+ * SMS_FULL_PARTS files a game gets): run_selftests.sh builds and runs this
+ * test with them too and checks that they hold the single file's functions. */
 #ifdef SMS_TEST_GENERATE
 #include "code_generator.h"
 #include <string.h>
@@ -26,7 +29,9 @@ int main(int argc,char **argv){
     funclist_add(&fl,0x100,-1,NULL,FUNC_SRC_CONFIG,true);
     funclist_add(&fl,0x300,-1,NULL,FUNC_SRC_CONFIG,true);
     GameConfig cfg={0};strcpy(cfg.output_prefix,"bankfixture");
-    cg_emit(&rom,&fl,&cfg,argv[1]);funclist_free(&fl);return 0;
+    cg_emit(&rom,&fl,&cfg,argv[1]);
+    GameConfig parts={0};strcpy(parts.output_prefix,"bankparts");parts.full_parts=SMS_FULL_PARTS;
+    cg_emit(&rom,&fl,&parts,argv[1]);funclist_free(&fl);return 0;
 }
 #else
 #include "sms_runtime.h"

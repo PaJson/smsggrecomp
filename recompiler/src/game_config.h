@@ -12,6 +12,10 @@
 #define GC_MAX_JT    256      /* [jump_tables] entries (more = a load error) */
 #define GC_MAX_IH    128      /* [insn_hooks] entries (more = a load error) */
 #define GC_ADDR_UNSET 0xFFFFFFFFu
+/* The generated function bodies are split into this many files, <prefix>_full_00.c .. _15.c, so a build
+ * compiles them at the same time. Everything that builds them lists the same files: cmake/SmsGame.cmake
+ * (SMSGG_FULL_PARTS) and a front end's own release build. */
+#define SMS_FULL_PARTS 16
 
 typedef struct {
     char        output_prefix[64];
@@ -23,6 +27,9 @@ typedef struct {
     char        mapper_kind[16];
     int         crc_mask_bank;      /* [game] crc_mask_bank: a 16 KB bank the ROM check ignores (-1 = none) */
     bool        fm_unit;            /* [sound] fm_unit: FM unit attached at power-on (the ROM drives it via $F2) */
+    int         full_parts;         /* function bodies in this many files (game_config_load: SMS_FULL_PARTS);
+                                       0 or 1 = one <prefix>_full.c (configs made by hand, e.g. the self-tests).
+                                       Not a game.toml key: the build scripts list a fixed set of files. */
 
     /* [hooks] - names of per-game C functions (defined in the game dir) wired into
      * g_game_spec: `void f(void)` for on_post_reset, `void f(uint64_t frame)` for

@@ -38,6 +38,9 @@ set_property(CACHE SMSGG_OPTIMIZATION PROPERTY STRINGS O1 O2 O3)
 if(NOT SMSGG_OPTIMIZATION MATCHES "^O[123]$")
     message(FATAL_ERROR "SMSGG_OPTIMIZATION must be O1, O2 or O3")
 endif()
+# The recompiler writes a game's function bodies into this many files, <prefix>_full_00.c .., so they
+# compile at the same time. Must match SMS_FULL_PARTS (recompiler/src/game_config.h).
+set(SMSGG_FULL_PARTS 16)
 
 # The runner = every source of a game exe except the generated ones. One list for sms_add_game and for
 # sms_add_runner_library (a front end's release kit: the runner compiled once, linked with a game's
@@ -138,7 +141,16 @@ function(sms_add_game TARGET)
     string(REGEX MATCH "rom[ \t]*=[ \t]*\"([^\"]+)\"" _match "${_text}")
     set(SMSGG_ROM "${CMAKE_CURRENT_SOURCE_DIR}/${CMAKE_MATCH_1}" CACHE FILEPATH "Owned cartridge ROM")
     set(_gen "${CMAKE_CURRENT_SOURCE_DIR}/generated")
-    set(_sources "${_gen}/${_prefix}_full.c" "${_gen}/${_prefix}_dispatch.c" "${_gen}/${_prefix}_layout.c")
+    # the function bodies in SMSGG_FULL_PARTS files first (the longest compiles start first), then the rest
+    set(_sources "")
+    math(EXPR _last "${SMSGG_FULL_PARTS} - 1")
+    foreach(_i RANGE ${_last})
+        if(_i LESS 10)
+            set(_i "0${_i}")
+        endif()
+        list(APPEND _sources "${_gen}/${_prefix}_full_${_i}.c")
+    endforeach()
+    list(APPEND _sources "${_gen}/${_prefix}_dispatch.c" "${_gen}/${_prefix}_layout.c")
     if(SMSGG_REGENERATE)
         if(NOT EXISTS "${SMSGG_ROM}")
             message(FATAL_ERROR "Set SMSGG_ROM to your supported extracted cartridge")
@@ -156,7 +168,8 @@ function(sms_add_game TARGET)
     else()
         foreach(_source IN LISTS _sources)
             if(NOT EXISTS "${_source}")
-                message(FATAL_ERROR "Missing generated source ${_source}; enable SMSGG_REGENERATE")
+                message(FATAL_ERROR "Missing generated source ${_source} (none yet, or made by an older SmsRecomp): "
+                    "regenerate (the game's build.ps1 does) or enable SMSGG_REGENERATE")
             endif()
         endforeach()
     endif()

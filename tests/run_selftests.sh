@@ -46,6 +46,15 @@ if $CC -I $R -DSMS_TEST_GENERATE tests/generator_bank_selftest.c $R/code_generat
    "$OUT/generate.exe" "$OUT/gen" >"$OUT/generate.log" 2>&1; then
     G="$RUN -I $OUT/gen"
     t generator_bank -- $G tests/generator_bank_selftest.c "$OUT/gen/bankfixture_full.c" "$OUT/gen/bankfixture_dispatch.c"
+    t generator_parts -- $G tests/generator_bank_selftest.c "$OUT"/gen/bankparts_full_*.c "$OUT/gen/bankparts_dispatch.c"
+    # the parts (SMS_FULL_PARTS files, as a game gets) hold the single file's functions, byte for byte and in order
+    want=$(sed -n 's/^#define SMS_FULL_PARTS \([0-9]*\).*/\1/p' $R/game_config.h)
+    np=$(ls "$OUT"/gen/bankparts_full_*.c | wc -l)
+    for f in "$OUT"/gen/bankparts_full_*.c; do sed -n '/^void /,$p' "$f"; done >"$OUT/split_bodies.txt"
+    sed -n '/^void /,$p' "$OUT/gen/bankfixture_full.c" >"$OUT/single_bodies.txt"
+    if [ -n "$want" ] && [ "$np" -eq "$want" ] && [ -s "$OUT/single_bodies.txt" ] && cmp -s "$OUT/split_bodies.txt" "$OUT/single_bodies.txt"; then
+        echo "ok   generator_split: $np part files hold the single file's functions, in order"
+    else echo "FAIL generator_split ($np part files, $want wanted; compare $OUT/split_bodies.txt with single_bodies.txt)"; fails=$((fails + 1)); fi
     t native_spans -- -DSMS_NATIVE_HOOKS $G tests/native_spans_selftest.c
 else echo "FAIL generate (fixture, see $OUT/generate.log)"; fails=$((fails + 1)); fi
 t native_hooks -- -DSMS_NATIVE_HOOKS $RUN tests/native_hooks_selftest.c

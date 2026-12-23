@@ -16,8 +16,11 @@
 void cg_probe(const SmsRom *rom, const FuncList *fl);
 
 /* Translate every discovered function to C and write the generated TUs into
- * out_dir: <prefix>_full.c (function bodies), <prefix>_dispatch.c (address ->
- * function lookup), <prefix>_layout.c (g_game_layout), <prefix>_funcs.h.
+ * out_dir: the function bodies (cfg->full_parts > 1: <prefix>_full_00.c ..,
+ * that many files of about equal size, compiled at the same time; else one
+ * <prefix>_full.c), <prefix>_dispatch.c (address -> function lookup),
+ * <prefix>_layout.c (g_game_layout), <prefix>_funcs.h. Body files of the other
+ * form or beyond the count are deleted, so a build never picks up stale ones.
  * No stubs: an untranslatable opcode aborts generation (PRINCIPLES #12). */
 void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg,
              const char *out_dir);

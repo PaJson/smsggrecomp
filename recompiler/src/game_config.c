@@ -28,6 +28,7 @@ static void load_int_array(toml_table_t *tab, const char *key,
 bool game_config_load(const char *path, GameConfig *out){
     memset(out, 0, sizeof(*out));
     out->crc_mask_bank = -1;
+    out->full_parts = SMS_FULL_PARTS;
     out->game_mode_addr = out->vblank_count_addr = out->player_object_addr = GC_ADDR_UNSET;
     copy_str(out->mapper_kind, sizeof(out->mapper_kind), "sega");
     out->platform = SMS_PLATFORM_SMS;

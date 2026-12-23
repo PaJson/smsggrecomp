@@ -8,9 +8,10 @@ param(
     [switch]$PortableDisplay,
     [switch]$ReferenceVDP,
     [switch]$ReferenceExecution,
-    [ValidateRange(1,8)][int]$Jobs=2
+    [ValidateRange(0,64)][int]$Jobs=0   # parallel compiles; 0 = one per logical processor (the generated C is 16 files)
 )
 $ErrorActionPreference='Stop'
+if($Jobs -eq 0) { $Jobs=[Environment]::ProcessorCount }
 $ProjectRoot=[IO.Path]::GetFullPath($ProjectRoot)
 $buildPath=if([IO.Path]::IsPathRooted($Build)) { [IO.Path]::GetFullPath($Build) } else { Join-Path $ProjectRoot $Build }
 $tools=Join-Path $Sdl 'bin'

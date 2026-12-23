@@ -102,8 +102,13 @@ void bankstate_init(BankState *bs, uint16_t entry, int entry_bank){
     bs->a_known = -1;
     bs->hl_known = -1;
     int es = entry >> 14;            /* entry's slot (0/1/2) */
-    if (entry_bank >= 0 && es < 3){
-        bs->slot[es]  = entry_bank;
+    if (es < 3){
+        /* the entry's own slot holds the bank its code is read from: its explicit bank, or for a fixed (-1)
+         * entry the reset mapping (trace_function reads slot s from bank s, and the dispatch runs the
+         * function only then). Before, a bank-2 routine's own calls into slot 2 were deferred: Sonic 1's
+         * object routine $BB84 calls $BCA5 three times, which was registered only because bytes decoded as
+         * code (a data word taken for a continuation) happened to write bank 2 first in address order. */
+        bs->slot[es]  = entry_bank >= 0 ? entry_bank : es;
         bs->known[es] = true;
     }
 }
@@ -441,10 +446,121 @@ static int push_reg(const Z80Insn *in){
         return (in->prefix==Z80_PFX_DD)?4:5;
     return -1;
 }
+/* ---- does a routine always return normally? (`ld rr,cont ; push rr ; call F`) ----
+ * F RETURNS NORMALLY when every path from its entry ends in a RET with the stack as at the entry (its own
+ * pushes popped, its return address untouched) and every routine it calls returns normally too. Then the
+ * word pushed before `call F` is an argument F reads below its return address (a data pointer: Sonic 2,
+ * Phantasy Star Plus text), not a continuation, and is not traced as code. Only a proof counts: whatever
+ * this walk cannot follow means "may drop" (the old behaviour, cont is traced): a pop / ex (sp) / sp change
+ * at depth 0, a RET above depth 0, a computed jump, HALT, code in RAM, slot-2 code of an unknown bank, a load
+ * of a mapper address $FFFC-$FFFF (the bank may change), recursion, too many states. Calls are proven the
+ * same way (memoised per routine); conditional branches are walked both ways. A routine two calls down that
+ * drops two return addresses ("abort N frames") makes every routine above it unproven, so such a caller
+ * keeps its cont. Env SMSREC_OLD_PUSHCALL=1: the old behaviour (no proof needed). */
+enum { RN_BUSY = 1, RN_YES, RN_NO };
+#define RN_MEMO 8192
+static struct { uint16_t addr; int16_t bank; uint8_t state; } g_rn[RN_MEMO];
+static int g_rn_n;
+static const SmsRom *g_rn_rom;               /* the memo belongs to this ROM */
+
+static bool insn_loads_mapper(const Z80Insn *in){
+    if (in->imm_bits != 16 || in->imm < 0xFFFC) return false;
+    if (in->prefix == Z80_PFX_NONE)                                    /* ld rr,nn / ld (nn),a / ld (nn),hl */
+        return in->opcode == 0x01 || in->opcode == 0x11 || in->opcode == 0x21 || in->opcode == 0x31 ||
+               in->opcode == 0x32 || in->opcode == 0x22;
+    if (in->prefix == Z80_PFX_ED)                                      /* ld (nn),bc/de/hl/sp */
+        return in->opcode == 0x43 || in->opcode == 0x53 || in->opcode == 0x63 || in->opcode == 0x73;
+    if (in->prefix == Z80_PFX_DD || in->prefix == Z80_PFX_FD)          /* ld ix/iy,nn / ld (nn),ix/iy */
+        return in->opcode == 0x21 || in->opcode == 0x22;
+    return false;
+}
+
+/* F at addr, read under bank `bank` for its own slot (other slots: slot 0 / 1 = banks 0 / 1 as at reset,
+   slot 2 only when F itself is in slot 2). */
+static bool returns_normally(const SmsRom *rom, uint16_t F, int bank, int level){
+    if (rom != g_rn_rom){ g_rn_rom = rom; g_rn_n = 0; }
+    if (level > 12 || F >= 0xC000) return false;
+    int fslot = F >> 14;
+    for (int i = 0; i < g_rn_n; i++)
+        if (g_rn[i].addr == F && g_rn[i].bank == bank) return g_rn[i].state == RN_YES;   /* busy = recursion: no */
+    if (g_rn_n >= RN_MEMO) return false;
+    int me = g_rn_n++;
+    g_rn[me].addr = F; g_rn[me].bank = (int16_t)bank; g_rn[me].state = RN_BUSY;
+    enum { MAXS = 1024 };
+    uint16_t wa[MAXS]; int8_t wd[MAXS]; int n = 0;
+    uint32_t seen[MAXS]; int nseen = 0, steps = 0;
+    bool ok = true;
+    wa[n] = F; wd[n] = 0; n++;
+    while (ok && n > 0){
+        n--; uint16_t a = wa[n]; int depth = wd[n];
+        for (;;){
+            if (++steps > 8192){ ok = false; break; }
+            uint32_t key = ((uint32_t)a << 8) | (uint8_t)depth;
+            bool dup = false; for (int i = 0; i < nseen; i++) if (seen[i] == key){ dup = true; break; }
+            if (dup) break;
+            if (nseen >= MAXS || a >= 0xC000){ ok = false; break; }
+            seen[nseen++] = key;
+            int slot = a >> 14;
+            int b = slot == fslot ? bank : slot;
+            if (slot == 2 && fslot != 2){ ok = false; break; }                 /* slot 2 of an unknown bank */
+            size_t off = rom_z80_to_offset(rom, a, b);
+            if (off == SIZE_MAX || off >= rom->size){ ok = false; break; }
+            uint8_t buf[4]; for (int k = 0; k < 4; k++) buf[k] = rom_read_offset(rom, off + (size_t)k);
+            Z80Insn in; z80_decode(buf, 4, a, &in);
+            if (in.illegal || in.is_halt || insn_loads_mapper(&in)){ ok = false; break; }
+            bool idx = in.prefix == Z80_PFX_DD || in.prefix == Z80_PFX_FD;
+            if (in.prefix == Z80_PFX_NONE || idx){
+                uint8_t op = in.opcode;
+                if (op == 0xC1 || op == 0xD1 || op == 0xF1 || op == 0xE1){         /* pop */
+                    if ((idx && op != 0xE1) || depth == 0){ ok = false; break; }    /* depth 0: its return address */
+                    depth--;
+                } else if (op == 0xC5 || op == 0xD5 || op == 0xF5 || op == 0xE5){  /* push */
+                    if ((idx && op != 0xE5) || depth >= 100){ ok = false; break; }
+                    depth++;
+                } else if (op == 0x33 || op == 0x3B || op == 0xF9 || op == 0xE3 || (op == 0x31 && !idx)){
+                    ok = false; break;                                              /* inc / dec / ld sp, ex (sp) */
+                }
+            } else if (in.prefix == Z80_PFX_ED && in.opcode == 0x7B){ ok = false; break; }   /* ld sp,(nn) */
+            if (in.cf == Z80_CF_RET){ if (depth != 0) ok = false; break; }           /* this path returns */
+            if (in.cf == Z80_CF_RET_COND){ if (depth != 0){ ok = false; break; } a = (uint16_t)(a + in.length); continue; }
+            if (in.cf == Z80_CF_JUMP){ if (!in.has_target){ ok = false; break; } a = in.target; continue; }
+            if (in.cf == Z80_CF_JUMP_COND){
+                if (!in.has_target || n >= MAXS){ ok = false; break; }
+                wa[n] = in.target; wd[n] = (int8_t)depth; n++;
+            }
+            if (in.cf == Z80_CF_CALL || in.cf == Z80_CF_CALL_COND){
+                if (!in.has_target){ ok = false; break; }
+                int ts = in.target >> 14;
+                if ((ts == 2 && fslot != 2) || !returns_normally(rom, in.target, ts == fslot ? bank : ts, level + 1)){
+                    ok = false; break;
+                }
+            }
+            a = (uint16_t)(a + in.length);
+        }
+    }
+    g_rn[me].state = ok ? RN_YES : RN_NO;
+    return ok;
+}
+
 /* `ld rr,cont ; push rr ; call F` where F discards its own return address (`pop hl ; ret`,
  * Phantasy Star LABEL_787B) so its RET resumes at `cont`. Returns true and sets *cont_addr
- * when the instruction right before the call is a push of an immediately-loaded register. */
+ * when the instruction right before the call is a push of an immediately-loaded register
+ * and F is not proven to return normally (returns_normally above). */
+static bool trace_push_call_pattern(const TraceResult *t, uint16_t call_addr, uint16_t *cont_addr);
 bool trace_push_call(const TraceResult *t, uint16_t call_addr, uint16_t *cont_addr){
+    if (!trace_push_call_pattern(t, call_addr, cont_addr)) return false;
+    static int old = -1;
+    if (old < 0) old = getenv("SMSREC_OLD_PUSHCALL") != NULL;
+    if (old || !t->rom) return true;
+    int ci = -1; for (int i = 0; i < t->insn_count; i++) if (t->insns[i].addr == call_addr){ ci = i; break; }
+    if (ci < 0) return true;
+    uint16_t F = t->insns[ci].insn.target;
+    int start_slot = t->start >> 14, slot = F >> 14;
+    if (slot == 2 && start_slot != 2) return true;                    /* F's bank unknown here */
+    int fb = (slot == start_slot && t->bank >= 0) ? t->bank : slot;   /* F's bank, as trace_function reads it */
+    return !returns_normally(t->rom, F, fb, 0);
+}
+static bool trace_push_call_pattern(const TraceResult *t, uint16_t call_addr, uint16_t *cont_addr){
     int ci=-1; for (int i=0;i<t->insn_count;i++) if (t->insns[i].addr==call_addr){ ci=i; break; }
     if (ci<1) return false;
     const Z80Insn *c=&t->insns[ci].insn;

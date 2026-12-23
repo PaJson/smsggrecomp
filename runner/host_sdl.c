@@ -22,6 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>    /* the frame limiter's high-resolution waitable timer */
+#endif
 
 static SDL_Window   *g_win;
 static SDL_Renderer *g_ren;
@@ -219,11 +223,43 @@ static void menu_key(int key){ hud_key(key); if (!hud_is_open()) nav_clear(); }
 
 /* ---- wall-clock frame limiter ----
  * Deadline-advance model: the deadline moves forward by exactly one frame period
- * each present, so the long-term rate is drift-free. We coarse-sleep (SDL_Delay)
- * to ~1 ms before the deadline, then spin the remainder for sub-ms precision. */
+ * each present, so the long-term rate is drift-free. Windows (10 1803 and later): a
+ * high-resolution waitable timer sleeps to ~0.25 ms before the deadline and only that
+ * rest is spun; spinning the last 1-2 ms of every frame was about half of the CPU time
+ * while playing. Elsewhere, or without that timer: SDL_Delay to ~1 ms before the
+ * deadline, then spin the remainder for sub-ms precision. */
 static double   g_perf_freq;
 static double   g_period_counts;   /* frame period in perf-counter units; 0 = uncapped */
 static uint64_t g_deadline;        /* perf-counter time this frame should end */
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+/* declared here: the SDK headers hide it below their default _WIN32_WINNT */
+WINBASEAPI HANDLE WINAPI CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+static HANDLE g_pace_timer;
+static int    g_pace_timer_state;  /* 0 = not made yet, 1 = ready, -1 = unavailable */
+/* Sleep about `ms` with sub-millisecond precision; false = no such timer (use the fallback). */
+static bool pace_sleep(double ms){
+    if (g_pace_timer_state == 0){
+        g_pace_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        g_pace_timer_state = g_pace_timer ? 1 : -1;
+    }
+    if (g_pace_timer_state < 0) return false;
+    LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(ms * 10000.0);   /* relative, in 100 ns units */
+    if (!SetWaitableTimer(g_pace_timer, &due, 0, NULL, NULL, FALSE)) return false;
+    WaitForSingleObject(g_pace_timer, INFINITE);
+    return true;
+}
+static void pace_timer_close(void){
+    if (g_pace_timer) CloseHandle(g_pace_timer);
+    g_pace_timer = NULL; g_pace_timer_state = 0;
+}
+#else
+static bool pace_sleep(double ms){ (void)ms; return false; }
+static void pace_timer_close(void){}
+#endif
 
 void host_set_frame_cap(double fps){
     g_perf_freq     = (double)SDL_GetPerformanceFrequency();
@@ -256,7 +292,8 @@ static void host_pace(void){
         now = SDL_GetPerformanceCounter();
         if (now >= g_deadline) break;
         double remain_ms = (double)(g_deadline - now) * 1000.0 / g_perf_freq;
-        if (remain_ms > 2.0) SDL_Delay((uint32_t)(remain_ms - 1.0));   /* else spin */
+        if (remain_ms > 0.5 && pace_sleep(remain_ms - 0.25)) continue;   /* precise sleep, then spin the rest */
+        if (remain_ms > 2.0) SDL_Delay((uint32_t)(remain_ms - 1.0));      /* no precise timer: coarse sleep, else spin */
     }
 }
 
@@ -603,6 +640,13 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
     }
     (void)fb_h;
 
+    /* Hold the loop to real time FIRST, then read the input: the next emulated frame gets the keys / pad
+     * as they are just before it runs (read before the wait, an input waited up to a frame longer). */
+    uint64_t end=SDL_GetPerformanceCounter();
+    if(g_work_start && g_work_count<8192)g_work_ms[g_work_count++]=(end-g_work_start)*1000.0/SDL_GetPerformanceFrequency();
+    host_pace();      /* display-refresh-independent */
+    g_work_start=SDL_GetPerformanceCounter();
+
     bool quit = g_shot_quit;
     test_keys();
     SDL_Event e;
@@ -710,15 +754,11 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
     if (hud_is_open()) g_extra_pad = g_extra_key = 0;     /* the menu owns X / Y; nothing stays held after it */
     hud_set_extra_buttons((uint8_t)(g_extra_pad | g_extra_key));
     nav_tick();
-
-    uint64_t end=SDL_GetPerformanceCounter();
-    if(g_work_start && g_work_count<8192)g_work_ms[g_work_count++]=(end-g_work_start)*1000.0/SDL_GetPerformanceFrequency();
-    host_pace();      /* hold the loop to realtime (display-refresh-independent) */
-    g_work_start=SDL_GetPerformanceCounter();
     return !quit;
 }
 
 void host_shutdown(void){
+    pace_timer_close();
 #ifdef SMS_GPU
     host_gl_shutdown();
 #endif

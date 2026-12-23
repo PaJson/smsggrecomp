@@ -36,7 +36,7 @@ void hud_set_options_page(const char *name, const HudOption *opts, int n);   /* 
 /* Called when the menu closes (e.g. to save the settings file). */
 void hud_set_on_close(void (*on_close)(void));
 
-/* Pages, listed in the order added (up to 12 with the engine's own CONTROLS).
+/* Pages, listed in the order added (up to 16 with the engine's own CONTROLS).
  * Option page: a list of options, with its own selection (not listed while it has none).
  * Drawn page: `draw` paints the page body into the box (x0,y0)-(x1,y1) of the w x h canvas; while
  * the player is inside, `key` (may be NULL = view only) receives UP / DOWN / LEFT / RIGHT / SELECT /

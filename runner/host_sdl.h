@@ -23,14 +23,15 @@ bool host_uses_gpu(void);
 
 /* Open a window showing the `crop_w`x`crop_h` region at (`crop_x`,`crop_y`) of
  * the runner's 256x192 ARGB framebuffer, scaled by `scale`. Returns false on
- * failure. Presentation is vsync-paced. */
+ * failure. Presentation is paced by the frame limiter (host_set_frame_cap), not vsync. */
 bool host_init(int fb_w, int fb_h,
                int crop_x, int crop_y, int crop_w, int crop_h,
                int scale, const char *title);
 
-/* Upload `fb` (fb_w*fb_h ARGB8888), draw, present, pump events, and pace the
- * loop to the frame cap (see host_set_frame_cap). Returns true to keep running,
- * false if the user requested quit (window close / Esc). */
+/* Upload `fb` (fb_w*fb_h ARGB8888), draw, present, pace the loop to the frame cap
+ * (see host_set_frame_cap), then pump events (the input is read just before the
+ * next frame runs). Returns true to keep running, false if the user requested quit
+ * (window close / Esc). */
 bool host_present(const uint32_t *fb, int fb_w, int fb_h);
 /* Esc in a game asks "quit the game?" first: true while that prompt is open (the caller pauses the
    emulation and draws hud_draw_quit_prompt over the frame; host_present returns false on "quit") */

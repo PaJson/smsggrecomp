@@ -52,7 +52,9 @@ if $CC -I $R -DSMS_TEST_GENERATE tests/generator_bank_selftest.c $R/code_generat
     np=$(ls "$OUT"/gen/bankparts_full_*.c | wc -l)
     for f in "$OUT"/gen/bankparts_full_*.c; do sed -n '/^void /,$p' "$f"; done >"$OUT/split_bodies.txt"
     sed -n '/^void /,$p' "$OUT/gen/bankfixture_full.c" >"$OUT/single_bodies.txt"
-    if [ -n "$want" ] && [ "$np" -eq "$want" ] && [ -s "$OUT/single_bodies.txt" ] && cmp -s "$OUT/split_bodies.txt" "$OUT/single_bodies.txt"; then
+    # (cksum, not cmp: GitHub's MSYS2 for the Check workflow has no diffutils)
+    if [ -n "$want" ] && [ "$np" -eq "$want" ] && [ -s "$OUT/single_bodies.txt" ] &&
+       [ "$(cksum < "$OUT/split_bodies.txt")" = "$(cksum < "$OUT/single_bodies.txt")" ]; then
         echo "ok   generator_split: $np part files hold the single file's functions, in order"
     else echo "FAIL generator_split ($np part files, $want wanted; compare $OUT/split_bodies.txt with single_bodies.txt)"; fails=$((fails + 1)); fi
     t native_spans -- -DSMS_NATIVE_HOOKS $G tests/native_spans_selftest.c

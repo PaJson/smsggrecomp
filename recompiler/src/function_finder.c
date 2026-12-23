@@ -8,8 +8,8 @@
 #include <stdio.h>
 
 /* ---- FuncList ---- */
-void funclist_init(FuncList *fl){ fl->items=NULL; fl->count=0; fl->cap=0; }
-void funclist_free(FuncList *fl){ free(fl->items); fl->items=NULL; fl->count=fl->cap=0; }
+void funclist_init(FuncList *fl){ memset(fl, 0, sizeof *fl); }
+void funclist_free(FuncList *fl){ free(fl->items); free(fl->ref_from); free(fl->ref_to); memset(fl, 0, sizeof *fl); }
 
 /* Any discovered entry at this address, regardless of bank (code-vs-data oracle
  * for dense jump-table bounding: a table cannot extend across known code). */
@@ -1169,6 +1169,45 @@ static JtDetect detect_jump_table(const TraceResult *t, int k){
     return r;
 }
 
+/* ---- references (for the code generator's reachability, FuncList.ref_from / ref_to) ----
+ * Discovery never forgets an entry, so one found through code that a later pass no longer traces
+ * (bytes decoded as code before a table's bound was known: Phantasy Star Plus bank-2 text read as
+ * `call c,$9220`) stays registered and would become C that nothing can reach. ff_discover therefore
+ * notes, in each pass from scratch, which traced function refers to which entry; after the fixpoint the
+ * last pass's notes are complete. */
+static int g_ref_src = -1;          /* the item ff_discover is tracing, -1 = none */
+static int g_ref_pass;              /* ... in this pass */
+static uint16_t g_ref_at;           /* ... at this instruction */
+/* Debug env SMSREC_WHO=<addr hex>:<bank> (bank -1 = fixed): which traced function registered that entry,
+   at which instruction, in which pass (a function nothing reachable refers to: what found it). */
+static void who_log(const FuncList *fl, uint16_t addr, int bank, uint8_t src){
+    static int parsed; static unsigned wa; static int wb, on;
+    if (!parsed){ const char *w = getenv("SMSREC_WHO"); on = w && sscanf(w, "%x:%d", &wa, &wb) == 2; parsed = 1; }
+    if (!on || wa != addr || wb != bank) return;
+    if (g_ref_src < 0) printf("[who] %04X bank %d registered before discovery (source %d)\n", addr, bank, src);
+    else printf("[who] %04X bank %d registered (source %d) by %s at %04X, pass %d\n", addr, bank, src,
+                fl->items[g_ref_src].name, g_ref_at, g_ref_pass);
+}
+static void ref_note(FuncList *fl, int to){
+    if (g_ref_src < 0 || to < 0) return;
+    if (fl->nref == fl->ref_cap){
+        fl->ref_cap = fl->ref_cap ? fl->ref_cap * 2 : 4096;
+        fl->ref_from = (int*)realloc(fl->ref_from, (size_t)fl->ref_cap * sizeof(int));
+        fl->ref_to   = (int*)realloc(fl->ref_to,   (size_t)fl->ref_cap * sizeof(int));
+        if (!fl->ref_from || !fl->ref_to){ fprintf(stderr,"[SmsRecomp] out of memory (references)\n"); exit(1); }
+    }
+    fl->ref_from[fl->nref] = g_ref_src; fl->ref_to[fl->nref] = to; fl->nref++;
+}
+/* The traced function refers to code at (T, bank): noted, and registered when unknown (returns true:
+ * a new entry). */
+static bool ff_ref(FuncList *fl, uint16_t T, int bank, uint8_t src){
+    int idx = funclist_find(fl, T, bank);
+    bool added = idx < 0;
+    if (added){ who_log(fl, T, bank, src); idx = funclist_add(fl, T, bank, NULL, src, true); }
+    ref_note(fl, idx);
+    return added;
+}
+
 /* Read a table's entries and seed each target as a function entry. Returns the
  * number of newly-seeded entries. */
 static int ff_seed_jt(const SmsRom *rom, FuncList *fl, const TraceResult *t, int k,
@@ -1229,7 +1268,7 @@ static int ff_seed_jt(const SmsRom *rom, FuncList *fl, const TraceResult *t, int
         if (in_blacklist(bl,bln,T)) continue;
         int b;
         if (!bankstate_target(bs,T,&b)) continue;         /* defer runtime-unknown bank */
-        if (funclist_find(fl,T,b)<0){ funclist_add(fl,T,b,NULL,FUNC_SRC_TABLE,true); seeded++; }
+        if (ff_ref(fl,T,b,FUNC_SRC_TABLE)) seeded++;
     }
     mark_data(d.base, (uint16_t)(d.base + count*JT_STRIDE), tbank);  /* table bytes are data, not code */
     if (seeded>0)
@@ -1306,10 +1345,7 @@ static int seed_vector_install(const SmsRom *rom, FuncList *fl, const TraceResul
             if (in_blacklist(bl,bln,imm)) return 0;
             int b;
             if (!bankstate_target(bs,imm,&b)) return 0;               /* defer runtime-unknown bank */
-            if (funclist_find(fl,imm,b)<0){
-                funclist_add(fl,imm,b,NULL,FUNC_SRC_TABLE,true); return 1;
-            }
-            return 0;
+            return ff_ref(fl,imm,b,FUNC_SRC_TABLE) ? 1 : 0;
         }
         if (insn_writes_rp(in,preg)) return 0;                        /* rr redefined otherwise: give up */
         exp=c->addr; i--;
@@ -1348,7 +1384,7 @@ static int seed_jp_island(const SmsRom *rom, FuncList *fl, uint16_t tbl,
         if (in_blacklist(bl,bln,T)) continue;
         int b;
         if (!bankstate_target(bs,T,&b)) continue;         /* defer runtime-unknown bank */
-        if (funclist_find(fl,T,b)<0){ funclist_add(fl,T,b,NULL,FUNC_SRC_TABLE,true); seeded++; }
+        if (ff_ref(fl,T,b,FUNC_SRC_TABLE)) seeded++;
     }
     return seeded;
 }
@@ -1362,6 +1398,7 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
     int isl_seeded = 0;
     g_disp_slot_n = 0;          /* dispatch slots accumulate monotonically below */
     g_pager_n = 0;              /* pager registry accumulates monotonically below */
+    for (int i=0;i<fl->count;i++) fl->items[i].root = true;   /* vectors, game.toml, the manifest */
     bool changed = true;
     int guard = 0;
     while (changed && guard++ < 64){
@@ -1371,6 +1408,7 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
          * must be re-derived rather than accreted. The final pass is correct. */
         g_data_iv_n = 0;
         jt_seeded = 0;
+        fl->nref = 0;           /* the references, too: only the last pass's are kept */
         /* snapshot current entry addresses for the "external" set */
         int n = fl->count;
         uint16_t *entries = (uint16_t*)malloc((size_t)(n>0?n:1)*sizeof(uint16_t));
@@ -1381,6 +1419,7 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
             int bank = fl->items[i].bank;
             if (in_blacklist(blacklist,blacklist_count,start)) continue;
             TraceResult tr;
+            g_ref_src = i; g_ref_pass = guard;
             int visible=ff_visible_entries(fl,start,bank,entries,n);
             trace_function(rom, start, bank, entries, visible, &tr);
             detect_pager(&tr, start);   /* register A->slot mapper helpers for call propagation */
@@ -1391,6 +1430,7 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
             BankState bs; bankstate_init(&bs, start, bank);
             for (int k=0;k<tr.insn_count;k++){
                 bankstate_step(&bs, &tr.insns[k], k>0 ? &tr.insns[k-1] : NULL);
+                g_ref_at = tr.insns[k].addr;
                 const Z80Insn *in=&tr.insns[k].insn;
                 /* computed jp (hl): auto-detect a pointer table and seed targets.
                  * Run this even when the site is ALSO a push-ret computed CALL
@@ -1425,10 +1465,8 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                     uint16_t rt; int rb;
                     if (trace_ret_jump_target_reg(&tr, tr.insns[k].addr, &rt) && rt < 0xC000 &&
                         !in_blacklist(blacklist,blacklist_count,rt) && bankstate_target(&bs, rt, &rb) &&
-                        funclist_find(fl,rt,rb)<0){
-                        funclist_add(fl,rt,rb,NULL,FUNC_SRC_JUMP,true);
+                        ff_ref(fl,rt,rb,FUNC_SRC_JUMP))
                         changed=true;
-                    }
                     /* its continuation, when the trace does not contain it: the codegen resumes there
                      * by address (`call_by_address(cont)`), so it must be a function. Only a completed
                      * trace has the stack dataflow (Golvellius $2148 -> $2149: nothing else in
@@ -1437,10 +1475,8 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                     if (trace_ret_jump(&tr, tr.insns[k].addr, &rc, &hc) && hc && rc < 0xC000 &&
                         !insns_have(&tr, rc) &&
                         !in_blacklist(blacklist,blacklist_count,rc) && bankstate_target(&bs, rc, &rb) &&
-                        funclist_find(fl,rc,rb)<0){
-                        funclist_add(fl,rc,rb,NULL,FUNC_SRC_JUMP,true);
+                        ff_ref(fl,rc,rb,FUNC_SRC_JUMP))
                         changed=true;
-                    }
                 }
                 bool is_call = (in->cf==Z80_CF_CALL || in->cf==Z80_CF_CALL_COND);
                 /* only the `visible` entries ff_visible_entries wrote: the rest of the array holds
@@ -1460,15 +1496,14 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                 int tbank;
                 if (!bankstate_target(&bs, T, &tbank)) continue;  /* RAM / defer */
                 uint8_t src = is_call ? FUNC_SRC_CALL : FUNC_SRC_JUMP;
-                if (funclist_find(fl,T,tbank)<0){
-                    funclist_add(fl,T,tbank,NULL,src,true);
-                    changed=true;
-                }
+                if (ff_ref(fl,T,tbank,src)) changed=true;
             }
             trace_free(&tr);
         }
         free(entries);
     }
+    g_ref_src = -1;
+    fl->refs_valid = !changed;   /* a fixpoint: the last pass traced every entry */
     if (g_data_iv_n || jt_seeded)
         printf("[SmsRecomp] auto jump-tables: %d table(s), %d target(s) seeded\n",
                g_data_iv_n, jt_seeded);

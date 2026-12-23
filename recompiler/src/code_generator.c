@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -1068,8 +1069,8 @@ static void emit_function(FILE *o, const SmsRom *rom, const FuncEntry *fe,
     G_TR = NULL;
 }
 
-/* ---- file writers ---- */
-static void write_funcs_header(const char *path, const char *pfx, const FuncList *fl){
+/* ---- file writers (keep[i]: item i is emitted) ---- */
+static void write_funcs_header(const char *path, const char *pfx, const FuncList *fl, const uint8_t *keep){
     FILE *h=fopen(path,"w");
     if (!h){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1); }
     fprintf(h,
@@ -1087,12 +1088,12 @@ static void write_funcs_header(const char *path, const char *pfx, const FuncList
         "uint8_t sms_test_r(uint8_t real);       /* runner: LD A,R value (identity unless SMS_FIXED_R test mode) */\n"
         "void sms_call_unbalanced(uint16_t at);   /* runner: CALL returned with SP below pre-call (diagnostic) */\n\n", pfx, pfx);
     for (int i=0;i<fl->count;i++)
-        if (fl->items[i].is_entry)
+        if (keep[i])
             fprintf(h,"void %s(void);\n", fl->items[i].name);
     fclose(h);
 }
 
-static void write_dispatch(const char *path, const char *pfx, const FuncList *fl){
+static void write_dispatch(const char *path, const char *pfx, const FuncList *fl, const uint8_t *keep){
     FILE *d=fopen(path,"w");
     if (!d){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1); }
     fprintf(d,
@@ -1105,14 +1106,14 @@ static void write_dispatch(const char *path, const char *pfx, const FuncList *fl
         "void call_by_address(uint16_t addr){\n    switch (addr){\n", pfx, pfx);
     uint8_t *seen=(uint8_t*)calloc(0x10000,1);
     for (int i=0;i<fl->count;i++){
-        if (!fl->items[i].is_entry) continue;
+        if (!keep[i]) continue;
         uint16_t a=fl->items[i].addr;
         if (seen[a]) continue;
         seen[a]=1;
         /* gather all bank variants at this address */
         int vidx[64]; int nv=0;
         for (int j=0;j<fl->count && nv<64;j++)
-            if (fl->items[j].is_entry && fl->items[j].addr==a) vidx[nv++]=j;
+            if (keep[j] && fl->items[j].addr==a) vidx[nv++]=j;
         if (nv == 1 && a < 0x0400){
             fprintf(d,"    case 0x%04X: %s(); return;\n", a, fl->items[vidx[0]].name);
         } else if(nv==1){
@@ -1200,40 +1201,115 @@ static void write_full_head(FILE *o, const char *pfx, const GameConfig *cfg, int
     if (cfg->ih_n) fprintf(o,"\n");
 }
 
-/* Split the function bodies (tmp: binary, '\n' only; off[0..m] = where each function starts, off[m] = the
-   end) into nparts files <prefix>_full_NN.c: contiguous runs of whole functions, function j going to part
-   floor(off[j] * nparts / total), so every part holds about total / nparts bytes (one very large function
-   can leave the next part empty: it still gets its head, the build scripts list every part). The parts
-   are written in text mode, like every other generated file. Returns the largest part's size. */
-static long split_full(FILE *tmp, const long *off, int m, int nparts, const char *out_dir, const char *pfx,
-                       const GameConfig *cfg){
-    long total = off[m];
-    char *buf = (char*)malloc((size_t)(total > 0 ? total : 1));
-    if (!buf){ fprintf(stderr,"[cg_emit] out of memory splitting %ld bytes\n", total); exit(1); }
-    rewind(tmp);
-    if (total > 0 && fread(buf, 1, (size_t)total, tmp) != (size_t)total){
-        fprintf(stderr,"[cg_emit] cannot read back the function bodies\n"); exit(1);
-    }
-    long largest = 0;
+/* Write the kept function bodies (buf = the temporary file: binary, '\n' only; function j = the bytes
+   off[j] .. off[j+1], kept when keepj[j]) into nparts files <prefix>_full_NN.c (nparts 1: the single
+   <prefix>_full.c): contiguous runs of whole functions in table order, a function going to part
+   floor(kept bytes before it * nparts / kept total), so every part holds about the same (one very large
+   function can leave the next part empty: it still gets its head, the build scripts list every part).
+   Text mode, like every other generated file. Returns the largest part's size. */
+static long write_bodies(const char *buf, const long *off, const uint8_t *keepj, int m, int nparts,
+                         const char *out_dir, const char *pfx, const GameConfig *cfg){
+    long total = 0;
+    for (int j = 0; j < m; j++) if (keepj[j]) total += off[j+1] - off[j];
+    long largest = 0, before = 0;
     int j = 0;
     for (int p = 0; p < nparts; p++){
         char path[600];
-        snprintf(path, sizeof path, "%s/%s_full_%02d.c", out_dir, pfx, p);
+        if (nparts > 1) snprintf(path, sizeof path, "%s/%s_full_%02d.c", out_dir, pfx, p);
+        else            snprintf(path, sizeof path, "%s/%s_full.c", out_dir, pfx);
         FILE *o = fopen(path, "w");
         if (!o){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1); }
-        write_full_head(o, pfx, cfg, p, nparts);
-        long start = j < m ? off[j] : total;
-        while (j < m && (int)(((long long)off[j] * nparts) / (total > 0 ? total : 1)) <= p) j++;
-        if (p == nparts - 1) j = m;
-        long end = j < m ? off[j] : total;
-        if (end > start && fwrite(buf + start, 1, (size_t)(end - start), o) != (size_t)(end - start)){
-            fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1);
+        write_full_head(o, pfx, cfg, nparts > 1 ? p : -1, nparts);
+        long size = 0;
+        for (; j < m; j++){
+            if (!keepj[j]) continue;
+            if (p < nparts - 1 && (int)(((long long)before * nparts) / (total > 0 ? total : 1)) > p) break;
+            long len = off[j+1] - off[j];
+            if (len > 0 && fwrite(buf + off[j], 1, (size_t)len, o) != (size_t)len){
+                fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1);
+            }
+            before += len; size += len;
         }
         if (fclose(o)){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1); }
-        if (end - start > largest) largest = end - start;
+        if (size > largest) largest = size;
     }
-    free(buf);
     return largest;
+}
+
+static uint32_t name_hash(const char *s, size_t n){
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++){ h ^= (uint8_t)s[i]; h *= 16777619u; }
+    return h;
+}
+
+/* Which entries get C (keep[] per item). With the finder's references (fl->refs_valid: ff_discover reached
+   its fixpoint): the entries reachable from the roots (FuncEntry.root: vectors, game.toml, the dispatch
+   manifest) over those references and over the references in each kept function's generated C, which is
+   what the runtime can call: an entry's name, and the literal address of a call_by_address /
+   SMS_CALL_BANKED (every entry at that address, as the dispatch picks the mapped bank's). Else (lists made
+   by hand: the self-tests; or env SMSREC_KEEP_ALL=1, for comparisons) every entry. */
+static void reach(const FuncList *fl, const char *buf, const long *off, const int *eidx, int m, uint8_t *keep){
+    int n = fl->count;
+    if (!fl->refs_valid || getenv("SMSREC_KEEP_ALL")){ for (int i = 0; i < n; i++) keep[i] = fl->items[i].is_entry; return; }
+    int nn = n > 0 ? n : 1;
+    int *ej = (int*)malloc((size_t)nn*sizeof(int)), *cnt = (int*)calloc((size_t)nn + 1, sizeof(int));
+    int *adj = (int*)malloc((size_t)(fl->nref > 0 ? fl->nref : 1)*sizeof(int)), *pos = (int*)malloc((size_t)nn*sizeof(int));
+    int *first_at = (int*)malloc(0x10000*sizeof(int)), *next_at = (int*)malloc((size_t)nn*sizeof(int));
+    int *work = (int*)malloc((size_t)nn*sizeof(int));
+    int hsize = 1; while (hsize < 2*n + 2) hsize <<= 1;
+    int *ht = (int*)malloc((size_t)hsize*sizeof(int));
+    if (!ej || !cnt || !adj || !pos || !first_at || !next_at || !work || !ht){ fprintf(stderr,"[cg_emit] out of memory\n"); exit(1); }
+    for (int i = 0; i < n; i++) ej[i] = -1;
+    for (int j = 0; j < m; j++) ej[eidx[j]] = j;
+    for (int k = 0; k < fl->nref; k++) cnt[fl->ref_from[k] + 1]++;          /* the finder's references by source */
+    for (int i = 0; i < n; i++) cnt[i+1] += cnt[i];
+    memcpy(pos, cnt, (size_t)nn*sizeof(int));
+    for (int k = 0; k < fl->nref; k++) adj[pos[fl->ref_from[k]]++] = fl->ref_to[k];
+    for (int a = 0; a < 0x10000; a++) first_at[a] = -1;                    /* the entries at each address */
+    for (int i = n - 1; i >= 0; i--)
+        if (fl->items[i].is_entry){ next_at[i] = first_at[fl->items[i].addr]; first_at[fl->items[i].addr] = i; }
+    for (int h = 0; h < hsize; h++) ht[h] = -1;                               /* the entries by name */
+    for (int i = 0; i < n; i++){
+        if (!fl->items[i].is_entry) continue;
+        uint32_t h = name_hash(fl->items[i].name, strlen(fl->items[i].name)) & (uint32_t)(hsize - 1);
+        while (ht[h] >= 0) h = (h + 1) & (uint32_t)(hsize - 1);
+        ht[h] = i;
+    }
+    int nw = 0;
+#define CG_MARK(t) do { int t_ = (t); if (t_ >= 0 && fl->items[t_].is_entry && !keep[t_]){ keep[t_] = 1; work[nw++] = t_; } } while (0)
+    for (int i = 0; i < n; i++) if (fl->items[i].root) CG_MARK(i);
+    while (nw > 0){
+        int i = work[--nw];
+        for (int k = cnt[i]; k < cnt[i+1]; k++) CG_MARK(adj[k]);
+        int j = ej[i];
+        if (j < 0) continue;
+        const char *p = buf + off[j], *e = buf + off[j+1];
+        while (p < e){
+            unsigned char c = (unsigned char)*p;
+            if (isdigit(c)){ while (p < e && (isalnum((unsigned char)*p) || *p == '_')) p++; continue; }   /* a number */
+            if (!(isalpha(c) || c == '_')){ p++; continue; }
+            const char *s = p;
+            while (p < e && (isalnum((unsigned char)*p) || *p == '_')) p++;
+            size_t len = (size_t)(p - s);
+            if (len == 15 && (!memcmp(s, "call_by_address", 15) || !memcmp(s, "SMS_CALL_BANKED", 15))){
+                if (e - p > 3 && p[0] == '(' && p[1] == '0' && p[2] == 'x'){
+                    unsigned a = 0; int d = 0; const char *q = p + 3;
+                    for (; q < e && d < 4 && isxdigit((unsigned char)*q); q++, d++)
+                        a = a * 16 + (unsigned)(isdigit((unsigned char)*q) ? *q - '0' : (toupper((unsigned char)*q) - 'A' + 10));
+                    if (d == 4) for (int t = first_at[a]; t >= 0; t = next_at[t]) CG_MARK(t);
+                }
+                continue;
+            }
+            if (len >= sizeof fl->items[0].name) continue;
+            uint32_t h = name_hash(s, len) & (uint32_t)(hsize - 1);
+            for (; ht[h] >= 0; h = (h + 1) & (uint32_t)(hsize - 1)){
+                const char *nm = fl->items[ht[h]].name;
+                if (strlen(nm) == len && !memcmp(nm, s, len)){ CG_MARK(ht[h]); break; }
+            }
+        }
+    }
+#undef CG_MARK
+    free(ej); free(cnt); free(adj); free(pos); free(first_at); free(next_at); free(work); free(ht);
 }
 
 void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg, const char *out_dir){
@@ -1243,64 +1319,96 @@ void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg, const
 
     const char *pfx = cfg->output_prefix;
     const int nparts = cfg->full_parts > 1 ? cfg->full_parts : 1;
+    const int nih = cfg->ih_n < GC_MAX_IH ? cfg->ih_n : GC_MAX_IH;
     char path[600];
 
-    int n = fl->count;
-    uint16_t *ents=(uint16_t*)malloc((size_t)(n>0?n:1)*sizeof(uint16_t));
-    long *off=(long*)malloc((size_t)(n+1)*sizeof(long));   /* parts: where each emitted function starts */
+    int n = fl->count, nn = n > 0 ? n : 1;
+    uint16_t *ents=(uint16_t*)malloc((size_t)nn*sizeof(uint16_t));
+    long *off=(long*)malloc((size_t)(nn+1)*sizeof(long));       /* emitted function j: its bytes start */
+    int *eidx=(int*)malloc((size_t)nn*sizeof(int));             /* ... its item */
+    int *egaps=(int*)malloc((size_t)nn*sizeof(int));            /* ... its fall-through gaps */
+    uint8_t *eih=(uint8_t*)calloc((size_t)nn*(size_t)(nih > 0 ? nih : 1), 1);   /* ... the hooks in it */
+    if (!ents || !off || !eidx || !egaps || !eih){ fprintf(stderr,"[cg_emit] out of memory\n"); exit(1); }
 
-    snprintf(path,sizeof path,"%s/%s_funcs.h", out_dir, pfx);
-    write_funcs_header(path, pfx, fl);
-
-    /* the function bodies: straight into <prefix>_full.c, or (parts) into a temporary file that is then
-       split; binary there, so the offsets count bytes and the parts get the same line ends as the rest */
-    snprintf(path,sizeof path, nparts > 1 ? "%s/%s_full.tmp" : "%s/%s_full.c", out_dir, pfx);
-    FILE *o=fopen(path, nparts > 1 ? "w+b" : "w");
+    /* every entry's body into a temporary file (binary: the offsets count bytes); which of them are written
+       out is decided afterwards (reach) */
+    snprintf(path,sizeof path,"%s/%s_full.tmp", out_dir, pfx);
+    FILE *o=fopen(path,"w+b");
     if (!o){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1); }
-    if (nparts == 1) write_full_head(o, pfx, cfg, -1, 1);
     G_CFG = cfg;
-    int emitted=0;
+    int m=0;
     for (int i=0;i<n;i++){
         if (!fl->items[i].is_entry) continue;
-        if (nparts > 1) off[emitted] = ftell(o);
+        int ih_before[GC_MAX_IH];
+        memcpy(ih_before, G_IH_USED, sizeof ih_before);
+        int gaps_before = G_GAPS;
+        off[m] = ftell(o); eidx[m] = i;
         emit_function(o, rom, &fl->items[i], ents, n);
-        emitted++;
+        egaps[m] = G_GAPS - gaps_before;
+        for (int h=0; h<nih; h++) if (G_IH_USED[h] != ih_before[h]) eih[(size_t)m*(size_t)nih + (size_t)h] = 1;
+        m++;
     }
-    if (nparts > 1) off[emitted] = ftell(o);
-    long largest = 0;
-    if (nparts > 1){
-        fflush(o);
-        largest = split_full(o, off, emitted, nparts, out_dir, pfx, cfg);
+    off[m] = ftell(o);
+    long total = off[m];
+    char *buf = (char*)malloc((size_t)(total > 0 ? total : 1));
+    if (!buf){ fprintf(stderr,"[cg_emit] out of memory (%ld bytes)\n", total); exit(1); }
+    rewind(o);
+    if ((total > 0 && fread(buf, 1, (size_t)total, o) != (size_t)total) || ferror(o) || fclose(o)){
+        fprintf(stderr,"[cg_emit] cannot read back %s\n", path); exit(1);
     }
-    if (ferror(o) || fclose(o)){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); exit(1); }
-    /* only this run's files stay: the temporary file, a single file from an older recompiler or parts
-       beyond the count would be compiled or read by mistake */
+    remove(path);
+
+    uint8_t *keep=(uint8_t*)calloc((size_t)nn,1), *keepj=(uint8_t*)calloc((size_t)nn,1);
+    if (!keep || !keepj){ fprintf(stderr,"[cg_emit] out of memory\n"); exit(1); }
+    reach(fl, buf, off, eidx, m, keep);
+    int kept=0, gaps=0; long dropped=0;
+    for (int j=0;j<m;j++){
+        keepj[j] = keep[eidx[j]];
+        if (keepj[j]){ kept++; gaps += egaps[j]; } else dropped += off[j+1] - off[j];
+    }
+    if (kept < m && getenv("SMSREC_DROP_LOG"))
+        for (int j=0;j<m;j++)
+            if (!keepj[j]) printf("[cg_emit] dropped %s (%ld bytes of C): nothing reachable refers to it\n",
+                                  fl->items[eidx[j]].name, off[j+1] - off[j]);
+
+    snprintf(path,sizeof path,"%s/%s_funcs.h", out_dir, pfx);
+    write_funcs_header(path, pfx, fl, keep);
+    long largest = write_bodies(buf, off, keepj, m, nparts, out_dir, pfx, cfg);
+    free(buf);
+    /* only this run's files stay: a single file from an older recompiler or parts beyond the count would
+       be compiled or read by mistake */
     {   char old[600];
-        if (nparts > 1){ remove(path); snprintf(old,sizeof old,"%s/%s_full.c", out_dir, pfx); remove(old); }
+        if (nparts > 1){ snprintf(old,sizeof old,"%s/%s_full.c", out_dir, pfx); remove(old); }
         for (int p = nparts > 1 ? nparts : 0; p < 100; p++){
             snprintf(old,sizeof old,"%s/%s_full_%02d.c", out_dir, pfx, p); remove(old);
         }
     }
-    free(off);
     /* a hook address that is no instruction start of any recompiled function (e.g. the middle of an
-       instruction) would silently do nothing */
-    for (int h=0; h<cfg->ih_n && h<GC_MAX_IH; h++)
-        if (!G_IH_USED[h]) fprintf(stderr,"[cg_emit] ERROR: [insn_hooks] %s at 0x%04X is not an instruction of any recompiled function - hook NOT applied\n", cfg->ih_func[h], cfg->ih_addr[h]);
+       instruction), or only of functions nothing reaches, would silently do nothing */
+    for (int h=0; h<nih; h++){
+        bool any=false, live=false;
+        for (int j=0;j<m;j++) if (eih[(size_t)j*(size_t)nih + (size_t)h]){ any=true; if (keepj[j]) live=true; }
+        if (!any) fprintf(stderr,"[cg_emit] ERROR: [insn_hooks] %s at 0x%04X is not an instruction of any recompiled function - hook NOT applied\n", cfg->ih_func[h], cfg->ih_addr[h]);
+        else if (!live) fprintf(stderr,"[cg_emit] ERROR: [insn_hooks] %s at 0x%04X is only in functions nothing reachable refers to - hook NOT applied\n", cfg->ih_func[h], cfg->ih_addr[h]);
+    }
 
     snprintf(path,sizeof path,"%s/%s_dispatch.c", out_dir, pfx);
-    write_dispatch(path, pfx, fl);
+    write_dispatch(path, pfx, fl, keep);
 
     snprintf(path,sizeof path,"%s/%s_layout.c", out_dir, pfx);
     write_layout(path, pfx, cfg, rom);
 
-    free(ents);
+    free(ents); free(off); free(eidx); free(egaps); free(eih); free(keep); free(keepj);
     if (nparts > 1)
         printf("[cg_emit] wrote %d functions to %s/%s_full_00..%02d.c (%d parts, the largest %.2f MB) and %s_{dispatch,layout}.c (+%s_funcs.h)\n",
-               emitted, out_dir, pfx, nparts - 1, nparts, largest / 1e6, pfx, pfx);
+               kept, out_dir, pfx, nparts - 1, nparts, largest / 1e6, pfx, pfx);
     else
         printf("[cg_emit] wrote %d functions to %s/%s_{full,dispatch,layout}.c (+%s_funcs.h)\n",
-               emitted, out_dir, pfx, pfx);
-    if (G_GAPS) printf("[cg_emit] %d fall-through gaps (overlapping or truncated decodes) jump explicitly to their successor (SMSREC_GAP_LOG=1 lists them)\n", G_GAPS);
+               kept, out_dir, pfx, pfx);
+    if (kept < m)
+        printf("[cg_emit] dropped %d functions nothing reachable refers to (%.2f MB of C; SMSREC_DROP_LOG=1 lists them)\n",
+               m - kept, dropped / 1e6);
+    if (gaps) printf("[cg_emit] %d fall-through gaps (overlapping or truncated decodes) jump explicitly to their successor (SMSREC_GAP_LOG=1 lists them)\n", gaps);
 }
 
 /* ======================================================================== *

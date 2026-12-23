@@ -34,12 +34,20 @@ typedef struct {
     char     name[32];    /* func_BBBB or configured name */
     uint8_t  source;      /* OR of FuncSource */
     bool     is_entry;    /* standalone function (vs internal label) */
+    bool     root;        /* registered before ff_discover (vectors, game.toml, dispatch manifest) */
 } FuncEntry;
 
 typedef struct {
     FuncEntry *items;
     int        count;
     int        cap;
+    /* The references ff_discover's last pass found (item index ref_from[k] -> ref_to[k]): every target a
+     * traced function registers or would register, also the ones the generated C cannot show (jump
+     * tables, RAM vectors, jp islands). refs_valid = ff_discover ran; the code generator then emits only
+     * the entries reachable from the roots over these and the references in the generated C. */
+    int       *ref_from, *ref_to;
+    int        nref, ref_cap;
+    bool       refs_valid;
 } FuncList;
 
 /* Address marked as data (not code) — bytes here are never decoded. */

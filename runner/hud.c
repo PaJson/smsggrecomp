@@ -267,6 +267,7 @@ typedef struct {
     int            (*back)(void);                  /* 1 = the page used Back itself */
     bool             map;                          /* full screen while inside; SELECT / Back opens it */
     bool             in_box;                       /* draws itself into the box at any width */
+    bool             hidden;                       /* left out of the list (hud_show_page) */
 } HudPage;
 enum { ROW_RESUME = -1, ROW_QUIT = -2 };
 static const char *s_title = "SETTINGS";
@@ -336,11 +337,11 @@ void hud_set_page_order(const char *const *names, int n){
 }
 void hud_set_open_page(int (*f)(void)){ s_open_page = f; }
 
-/* the menu's entries: page indices and ROW_*; option pages without options are left out */
+/* the menu's entries: page indices and ROW_*; option pages without options and hidden pages are left out */
 static int menu_rows(int *rows){
     int n = 0;
     rows[n++] = ROW_RESUME;
-    for (int i = 0; i < s_npages; i++) if (s_pages[i].draw || s_pages[i].nopts > 0) rows[n++] = i;
+    for (int i = 0; i < s_npages; i++) if (!s_pages[i].hidden && (s_pages[i].draw || s_pages[i].nopts > 0)) rows[n++] = i;
     rows[n++] = ROW_QUIT;
     return n;
 }
@@ -349,12 +350,20 @@ static int row_of(int page){
     for (int r = 0; r < n; r++) if (rows[r] == page) return r;
     return 0;
 }
+void hud_show_page(const char *name, bool on){
+    int i = hud_page_index(name);
+    if (i < 0 || s_pages[i].hidden == !on) return;
+    int rows[MAX_PAGES + 2], n = menu_rows(rows), at = s_row >= 0 && s_row < n ? rows[s_row] : ROW_RESUME;
+    s_pages[i].hidden = !on;
+    s_row = row_of(at);                                  /* the list moves, the highlighted entry stays the same */
+    if (at == i) s_inside = false;
+}
 
 /* ---- the CONTROLS page (the engine's own) ---- */
 static void controls_draw(uint32_t *fb, int w, int h, int x0, int y0, int x1, int y1){
     const uint32_t WHITE = 0xFFFFFFFF, CYAN = 0xFF60D0FF, GREY = 0xFFA0A0B0, YEL = 0xFFFFE040;
     bool keys = x1 - x0 >= 6 * 38, map = false;
-    for (int i = 0; i < s_npages; i++) map |= s_pages[i].map;
+    for (int i = 0; i < s_npages; i++) map |= s_pages[i].map && !s_pages[i].hidden;
     const HudShortcut fixed[] = {
         { "D-PAD",  "MOVE",         "ARROWS" },
         { "A / B",  "BUTTON 1 / 2", "Z / X" },
@@ -457,7 +466,7 @@ void hud_key(int key){
     if (key == HUD_KEY_MAP){                              /* SELECT: straight to the map */
         if (s_open){ close_menu(); return; }
         int m = -1;
-        for (int i = 0; i < s_npages; i++) if (s_pages[i].map){ m = i; break; }
+        for (int i = 0; i < s_npages; i++) if (s_pages[i].map && !s_pages[i].hidden){ m = i; break; }
         if (m >= 0){ open_menu(); s_row = row_of(m); s_inside = true; }
         return;
     }
@@ -612,7 +621,7 @@ static void draw_menu(uint32_t *fb, int w, int h){
     HudPage *pg = id >= 0 ? &s_pages[id] : NULL;
     bool big = w < 320;                                  /* drawn into the frame itself (no hi-res layers) */
     int longest = 9;                                     /* "QUIT GAME" */
-    for (int i = 0; i < s_npages; i++){ int l = (int)strlen(s_pages[i].name); if (l > longest) longest = l; }
+    for (int i = 0; i < s_npages; i++){ int l = s_pages[i].hidden ? 0 : (int)strlen(s_pages[i].name); if (l > longest) longest = l; }
     int mw = longest * 6 + (big ? 16 : 26), bx = 8 + mw + 4, bw = w - 8 - bx, bottom = h - 18;
     bool fits = bw - 8 >= 232;                           /* the game pages are laid out for this width */
     s_preview = false;

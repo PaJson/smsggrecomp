@@ -28,6 +28,7 @@ static void load_int_array(toml_table_t *tab, const char *key,
 bool game_config_load(const char *path, GameConfig *out){
     memset(out, 0, sizeof(*out));
     out->crc_mask_bank = -1;
+    out->slot2_bank = -1;
     out->full_parts = SMS_FULL_PARTS;
     out->game_mode_addr = out->vblank_count_addr = out->player_object_addr = GC_ADDR_UNSET;
     copy_str(out->mapper_kind, sizeof(out->mapper_kind), "sega");
@@ -71,12 +72,23 @@ bool game_config_load(const char *path, GameConfig *out){
     if (sn){ toml_datum_t d = toml_bool_in(sn,"fm_unit"); if (d.ok) out->fm_unit = d.u.b; }
 
     toml_table_t *mp = toml_table_in(root, "mapper");
-    if (mp){ toml_datum_t d = toml_string_in(mp,"kind"); if (d.ok){ copy_str(out->mapper_kind,sizeof(out->mapper_kind),d.u.s); free(d.u.s); } }
+    if (mp){
+        toml_datum_t d = toml_string_in(mp,"kind"); if (d.ok){ copy_str(out->mapper_kind,sizeof(out->mapper_kind),d.u.s); free(d.u.s); }
+        d = toml_int_in(mp,"slot2_bank"); if (d.ok) out->slot2_bank = (int)d.u.i;
+    }
 
     toml_table_t *fn = toml_table_in(root, "functions");
     load_int_array(fn, "extra",     out->extra,     &out->extra_count,     GC_MAX_FUNCS);
     load_int_array(fn, "banked",    out->banked,    &out->banked_count,    GC_MAX_FUNCS);
     load_int_array(fn, "blacklist", out->blacklist, &out->blacklist_count, GC_MAX_FUNCS);
+    {
+        toml_array_t *ta = fn ? toml_array_in(fn, "inline_text") : NULL;
+        if (ta && toml_array_nelem(ta) > GC_MAX_ITEXT){
+            fprintf(stderr,"[cfg] [functions] inline_text has %d entries, the limit is %d (GC_MAX_ITEXT)\n", toml_array_nelem(ta), GC_MAX_ITEXT);
+            toml_free(root); return false;
+        }
+    }
+    load_int_array(fn, "inline_text", out->inline_text, &out->inline_text_count, GC_MAX_ITEXT);
 
     toml_table_t *jt = toml_table_in(root, "jump_tables");
     if (jt){

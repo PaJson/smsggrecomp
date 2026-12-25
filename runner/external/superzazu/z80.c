@@ -1,6 +1,7 @@
 #include "z80.h"
 #include <stdint.h>
 uint8_t sms_test_r(uint8_t real);   /* smsggrecomp runner (glue.c) */
+uint8_t sms_test_bit_hl(uint8_t memptr_hi, uint8_t h);   /* the same */
 
 // MARK: timings
 static const uint8_t cyc_00[256] = {4, 10, 7, 6, 4, 4, 7, 4, 4, 11, 7, 6, 4, 4,
@@ -1465,8 +1466,9 @@ void exec_opcode_cb(z80* const z, uint8_t opcode) {
 
     // in bit (hl), x/y flags are handled differently:
     if (z_ == 6) {
-      z->yf = GET_BIT(5, z->mem_ptr >> 8);
-      z->xf = GET_BIT(3, z->mem_ptr >> 8);
+      const uint8_t xy = sms_test_bit_hl(z->mem_ptr >> 8, z->h);   /* smsggrecomp: test hook (SMS_FIXED_R) */
+      z->yf = GET_BIT(5, xy);
+      z->xf = GET_BIT(3, xy);
       z->cyc += 4;
     }
   } break;

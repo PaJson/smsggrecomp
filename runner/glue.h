@@ -47,6 +47,11 @@ void     glue_run(void);
  * work identically. */
 void     glue_run_interp(void);
 
+/* Extra CPU time: the program's next `cyc` cycles pass without the VDP and the sound chips moving on. For a game option
+ * such as faster walking, called once per frame (on_frame_post) while it applies: work that takes several frames takes
+ * fewer, the picture still comes 60 times a second and the music keeps its speed. */
+void     glue_extra_cpu_time(uint32_t cyc);
+
 /* Dump frame `frame` to `path` (PNG) when it completes. */
 void     glue_set_dump(uint64_t frame, const char *path);
 

@@ -652,7 +652,7 @@ static void draw_menu(uint32_t *fb, int w, int h){
         else if (fits || pg->in_box){
             s_preview = !s_inside;
             pg->draw(fb, w, h, bx + 4, cy0, bx + bw - 4, s_preview && pg->key ? cy1 - 11 : cy1);
-            if (s_preview && pg->key) footer(fb, w, h, cx0, cy1 - 7, pg->map ? "A  FULL SCREEN MAP" : "A  OPEN");
+            if (s_preview && pg->key) footer(fb, w, h, cx0, cy1 - 7, !pg->map ? "A  OPEN" : !strcmp(pg->name, "MAP") ? "A  FULL SCREEN MAP" : "A  FULL SCREEN");
             s_preview = false;
         } else text_wrapped(fb, w, h, cx0, cy0 + 2, cols, 3, "A  OPEN", C_GREY);
     }

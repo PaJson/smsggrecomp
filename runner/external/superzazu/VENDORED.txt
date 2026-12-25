@@ -6,3 +6,5 @@ Local changes to z80.c (z80.h and LICENSE are unchanged):
   no longer call INI / OUTI and then undo the step (commit 71f869a).
 - LD A,R returns sms_test_r(R) (runner/glue.c): the real R unless the test env SMS_FIXED_R is set
   (commit e94c4b3).
+- BIT n,(HL) takes its undocumented flag bits from sms_test_bit_hl (runner/glue.c): MEMPTR as before, H with
+  the test env SMS_FIXED_R, like the recompiled code.

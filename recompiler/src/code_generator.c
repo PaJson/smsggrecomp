@@ -328,6 +328,10 @@ static bool tr_has(uint16_t a){
     for (int i=0;i<G_TR->insn_count;i++) if (G_TR->insns[i].addr==a) return true;
     return false;
 }
+static bool tr_no_return(uint16_t a){
+    for (int i=0;i<G_TR->insn_count;i++) if (G_TR->insns[i].addr==a) return G_TR->insns[i].no_return;
+    return false;
+}
 /* Instruction k can continue at addr+len (no transfer, not-taken jp/jr/djnz/ret cc, a call's
  * return, halt) but the next emitted instruction is not that address (overlapping decode or the
  * trace stopped): the emitter must jump there explicitly. A single block-I/O insn stopped at an
@@ -337,7 +341,8 @@ static bool fallthrough_gap(const TraceResult *t, int k, uint16_t *nx){
     const Z80Insn *in = &t->insns[k].insn;
     if (!(in->cf==Z80_CF_NONE || in->cf==Z80_CF_JUMP_COND || in->cf==Z80_CF_CALL ||
           in->cf==Z80_CF_CALL_COND || in->cf==Z80_CF_RET_COND)) return false;
-    *nx = (uint16_t)(t->insns[k].addr + in->length);
+    if (t->insns[k].no_return) return false;        /* emit_call_target ends the path itself */
+    *nx = (uint16_t)(t->insns[k].addr + in->length + t->insns[k].skip);
     if (k+1 < t->insn_count && t->insns[k+1].addr == *nx) return false;
     if (in->cf==Z80_CF_NONE && z80_is_blockio_single(in)){
         bool has=false; for (int i=0;i<t->insn_count;i++) if (t->insns[i].addr==*nx){ has=true; break; }
@@ -592,12 +597,17 @@ static void emit_block(FILE *o, uint8_t op){
      * (21 cyc continuing / 16 last) so the VDP advances and IRQs are sampled
      * mid-op exactly like the interpreter — otherwise a long LDIR/OTIR with
      * interrupts enabled defers every VBlank to after it and the timeline
-     * diverges from the oracle. */
+     * diverges from the oracle. The instruction boundary BEFORE the op is sampled too (sms_tick(0)):
+     * an interrupt due there comes before the first iteration, not after it (it showed as one byte of a
+     * copy too many at a frame boundary, Ultima IV / Phantasy Star lockstep). */
+    fprintf(o,"        sms_tick(0);\n");
     fprintf(o,"        do {\n");
     emit_block_body(o, op, "            ");
-    /* post-body tick: this iteration's effect already ran (see sms_tick_post) */
-    fprintf(o,"            sms_tick_post((%s) ? 21 : 16);\n", contc);
-    fprintf(o,"        } while (%s);\n", contc);
+    /* post-body tick: this iteration's effect already ran (see sms_tick_post). After the last one the next
+     * instruction samples the interrupt, with its own address as the interrupted PC. */
+    fprintf(o,"            if (!(%s)) { sms_tick_last(16); break; }\n", contc);
+    fprintf(o,"            sms_tick_post(21);\n");
+    fprintf(o,"        } while (1);\n");
 }
 
 /* ---- ED group ---- */
@@ -694,7 +704,8 @@ static void emit_jump_target(FILE *o, uint16_t T, const char *condexpr, int extr
 }
 
 /* ---- call target (push return addr + C-call; pop happens at the RET) ---- */
-static void emit_call_target(FILE *o, uint16_t T, uint16_t ret, const char *condexpr, int extra, uint16_t at){
+static void emit_call_target(FILE *o, const Z80Insn *in, uint16_t ret, const char *condexpr, int extra, uint16_t at){
+    uint16_t T = in->target;
     char call[512];format_native_call(call,sizeof call,T);
     /* `ld rr,cont ; push rr ; call T` where T drops its own return address: SP == pre-call SP + 2
      * after the call means T's RET consumed our pushed cont -> continue there (not a propagation). */
@@ -708,12 +719,26 @@ static void emit_call_target(FILE *o, uint16_t T, uint16_t ret, const char *cond
      * RET'd to an ancestor — the "abort N frames" idiom), the Z80 control flow
      * went past us, so we must propagate the return up the C call stack rather
      * than resume after the call. Each ancestor repeats the check until SP
-     * matches, unwinding exactly the right number of frames. */
+     * matches, unwinding exactly the right number of frames.
+     * Callees that change this stack on purpose (StackFx, function_finder.h): FX_TAKES comes back with SP
+     * 2 higher (this function's own return address is gone: its next RET / task pause goes to the word
+     * above), FX_LEAVES with SP 2 * words lower; FX_KEEPS does not come back: the code at `ret` is a function
+     * of its own that runs when the stored address is jumped to. */
+    StackFx fx = G_TR ? ff_call_fx(G_TR, G_BS, in) : (StackFx){FX_NONE,0,false};
+    char after[256];
+    if (fx.kind==FX_TAKES)
+        snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 2) return; if (s->sp != (uint16_t)(_csp + 2)) sms_call_unbalanced(0x%04X);", at);
+    else if (fx.kind==FX_LEAVES)
+        snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != (uint16_t)(_csp - %d)) sms_call_unbalanced(0x%04X);", 2*fx.words, at);
+    else if (tr_no_return(at))
+        snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); call_by_address(0x%04X); return;", at, ret);
+    else
+        snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X);", at);
     if (condexpr){
-        fprintf(o,"        if (%s) { s->cyc += %d; uint16_t _csp = s->sp; s->sp = (uint16_t)(s->sp - 2); sms_write16(s->sp, 0x%04X); %s %sif ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); }\n",
-                condexpr, extra, ret, call, pcx, at);
+        fprintf(o,"        if (%s) { s->cyc += %d; uint16_t _csp = s->sp; s->sp = (uint16_t)(s->sp - 2); sms_write16(s->sp, 0x%04X); %s %s%s }\n",
+                condexpr, extra, ret, call, pcx, after);
     } else {
-        fprintf(o,"        { uint16_t _csp = s->sp; s->sp = (uint16_t)(s->sp - 2); sms_write16(s->sp, 0x%04X); %s %sif ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); }\n", ret, call, pcx, at);
+        fprintf(o,"        { uint16_t _csp = s->sp; s->sp = (uint16_t)(s->sp - 2); sms_write16(s->sp, 0x%04X); %s %s%s }\n", ret, call, pcx, after);
     }
 }
 
@@ -809,6 +834,10 @@ static void emit_cf(FILE *o, const Z80Insn *in, uint16_t addr){
                     char callbuf[128]; format_native_call(callbuf, sizeof callbuf, in->target);
                     if (tr_has(jcont)) fprintf(o,"        { uint16_t _csp = (uint16_t)(s->sp + 2); %s if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); goto L_%04X; }\n", callbuf, addr, jcont);
                     else fprintf(o,"        { uint16_t _csp = (uint16_t)(s->sp + 2); %s if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); call_by_address(0x%04X); return; }\n", callbuf, addr, jcont);
+                } else if (G_TR && trace_pushed_ret_jump(G_TR, addr)){
+                    /* our own word is on top of the stack and T returns: call T, then go on where its RET went */
+                    char callbuf[128]; format_native_call(callbuf, sizeof callbuf, in->target);
+                    fprintf(o,"        { uint16_t _ret = sms_read16(s->sp), _csp = (uint16_t)(s->sp + 2); %s if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); call_by_address(_ret); return; }\n", callbuf, addr);
                 } else emit_jump_target(o, in->target, NULL, 0);
             }
             break;
@@ -841,10 +870,10 @@ static void emit_cf(FILE *o, const Z80Insn *in, uint16_t addr){
                 emit_jump_target(o, in->target, cx, cextra);
             break; }
         case Z80_CF_CALL:
-            emit_call_target(o, in->target, next, NULL, 0, addr);
+            emit_call_target(o, in, next, NULL, 0, addr);
             break;
         case Z80_CF_CALL_COND:{ int cc=(in->opcode>>3)&7;
-            emit_call_target(o, in->target, next, cond(cc), 7, addr);
+            emit_call_target(o, in, next, cond(cc), 7, addr);
             break; }
         default: break;
     }
@@ -883,6 +912,22 @@ static int register_span_end(const TraceResult *tr,int k,const uint16_t *lbl,int
     return end;
 }
 
+/* The function begins with `ld sp,nn` (only instructions that leave the stack alone before it): see sms_sp_reset. */
+static bool starts_with_ld_sp(const TraceResult *t){
+    uint16_t a=t->start;
+    for (int n=0;n<8;n++){
+        const Z80Insn *in=NULL;
+        for (int i=0;i<t->insn_count;i++) if (t->insns[i].addr==a){ in=&t->insns[i].insn; break; }
+        if (!in || in->cf!=Z80_CF_NONE || in->is_halt) return false;
+        if (in->prefix==Z80_PFX_NONE){
+            if (in->opcode==0x31) return true;
+            if ((in->opcode&0xCF)==0xC5 || (in->opcode&0xCF)==0xC1 || in->opcode==0xF9 || in->opcode==0xE3 ||
+                in->opcode==0x33 || in->opcode==0x3B || in->opcode==0x39) return false;      /* uses the stack / SP */
+        } else if (in->prefix!=Z80_PFX_CB && !(in->prefix==Z80_PFX_ED && (in->opcode&0xC7)==0x46)) return false;   /* (im n) */
+        a=(uint16_t)(a+in->length);
+    }
+    return false;
+}
 /* ---- one function ---- */
 static void emit_function(FILE *o, const SmsRom *rom, const FuncEntry *fe,
                           uint16_t *ents, int nent){
@@ -984,6 +1029,7 @@ static void emit_function(FILE *o, const SmsRom *rom, const FuncEntry *fe,
     fprintf(o,"void %s(void){\n    Z80State *s = &g_z80; (void)s;\n", fe->name);
     for (int i=0;i<G_NAMB;i++) fprintf(o,"    uint16_t _ccsp_%04X = 0xFFFF;\n", G_AMB_JP[i]);
     fprintf(o,"    sms_enter(0x%04X);\n", fe->addr);
+    if (fe->addr != 0x0000 && starts_with_ld_sp(&tr)) fprintf(o,"    sms_sp_reset(0x%04X);\n", fe->addr);
     if (tr.truncated)
         fprintf(o,"    /* NOTE: trace truncated (hit unmapped/illegal); body covers the\n"
                   "       statically decodable portion. Runtime resolves the rest. */\n");

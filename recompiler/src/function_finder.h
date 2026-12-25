@@ -71,7 +71,13 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
 /* ---- per-function trace (shared by finder and code generator) ---- */
 #include "z80_decoder.h"
 
-typedef struct { uint16_t addr; Z80Insn insn; } TracedInsn;
+typedef struct {
+    uint16_t addr;
+    Z80Insn  insn;
+    uint16_t skip;      /* bytes of data right behind this instruction that the callee steps over (a CALL to an
+                         * inline-text routine, ff_set_inline_text): execution goes on at addr + length + skip */
+    bool     no_return; /* a CALL that never comes back here (FX_KEEPS on every path): the trace ends */
+} TracedInsn;
 
 typedef struct {
     uint16_t    start;
@@ -81,6 +87,37 @@ typedef struct {
     const SmsRom *rom; int bank;                        /* set by trace_function (for look-ahead at jump targets) */
     bool        complete;                               /* tracing finished, insns sorted by address */
 } TraceResult;
+
+/* ---- routines whose CALL is followed by a text ([functions] inline_text) ----
+ * `call PRINT ; db "text",0 ; next instruction`: PRINT reads its return address, prints the bytes up to the
+ * 0 and returns behind them (Ultima IV $5510 `ex (sp),hl ; call $5519 ; ex (sp),hl ; ret`). How the data
+ * ends is the routine's own rule, so the config names these routines; a plain `jp PRINT` stub counts too. */
+void ff_set_inline_text(const uint16_t *addrs, int count);
+
+/* ---- the usual bank of slot 2 ([mapper] slot2_bank) ----
+ * Code in slots 0 / 1 that calls into slot 2 without mapping a bank itself relies on the one its callers have there.
+ * A game that keeps one bank mapped for its main program names it (Ultima IV: 2), and a slot-2 target of an unknown
+ * bank is taken to be in it: discovery registers it, StackFx looks into it. A wrong guess only makes an unused
+ * function: the generated call checks the live bank. -1 = not set (such targets are resolved at run time only). */
+void ff_set_slot2_bank(int bank);
+
+/* ---- what a routine does to its caller's stack ----
+ * Besides returning normally a routine can
+ *   FX_KEEPS   take its own return address off the stack and store it in memory: the CALL does not come
+ *              back; the address behind it is jumped to later (Ultima IV $0B19 `pop hl ; ld (ix+2),l ;
+ *              ld (ix+3),h ; ret`: a task pauses until the next frame). Also a routine that calls an
+ *              FX_TAKES one.
+ *   FX_TAKES   come back, but with the return address of the routine that CALLED it taken off the stack
+ *              (Ultima IV $0AA5 `pop hl ; ex (sp),hl ; ld (ix+36),l ; ld (ix+37),h ; ret`): SP is 2 higher.
+ *   FX_LEAVES  come back with `words` more words on the stack (Ultima IV $07CE pushes the old bank under its
+ *              return address, `jp $07DE` pops it again): SP is 2 * words lower.
+ * Found by a symbolic walk over the routine's code, both ways at every branch. FX_KEEPS when a path does it
+ * (`always`: every path); FX_TAKES / FX_LEAVES only when every path does. */
+typedef enum { FX_NONE = 0, FX_KEEPS, FX_TAKES, FX_LEAVES } StackFxKind;
+typedef struct { StackFxKind kind; int words; bool always; } StackFx;
+/* F at `addr`; `bank` = the ROM bank of its slot (-1 = the slot's reset bank; a slot-2 routine of an unknown
+ * bank must not be asked about). */
+StackFx ff_stack_fx(const SmsRom *rom, uint16_t addr, int bank);
 
 /* Trace one function body from `start`, following fall-through and intra-
  * function jumps. `entries` (sorted addrs) are treated as external (tail
@@ -134,6 +171,15 @@ bool trace_ret_jump_push(const TraceResult *t, uint16_t ret_addr, uint16_t *push
  * another block) is on the stack: a call whose RET resumes at *cont_addr (stack dataflow). */
 bool trace_tail_jump_cont(const TraceResult *t, uint16_t jp_addr, uint16_t *cont_addr);
 
+/* jp to another function with a word this function pushed on top of the stack, not a constant, where the callee is
+ * proven to return normally (ff_returns): its RET takes that word, so execution goes on at an address known only at
+ * run time. Ultima IV $9685 `ld hl,TABLE ; rst $20 ; push hl ; ... ; jp $54CE` (a shop's routine, after a new line),
+ * $393B `ld l,(ix+42) ; ld h,(ix+43) ; push hl ; jp $399C` (a return address an FX_TAKES routine had stored). */
+bool trace_pushed_ret_jump(const TraceResult *t, uint16_t jp_addr);
+/* Does the routine return normally on every path, and so does every routine it calls? (FX_NONE alone can also mean
+ * "not understood".) */
+bool ff_returns(const SmsRom *rom, uint16_t addr, int bank);
+
 /* `ld rr,cont ; push rr ; call F` where F drops its own return address (`pop hl ; ret`) so
  * its RET resumes at `cont` (Phantasy Star LABEL_787B). After the call, SP == pre-call SP + 2
  * means exactly that: execution continues at cont in this function. */
@@ -164,3 +210,5 @@ void bankstate_step(BankState *bs, const TracedInsn *cur, const TracedInsn *prev
  * For trace_function: the ROM bank for an address in the entry's own slot is
  * the entry bank; other slots use the default reset mapping (slot i = bank i). */
 bool bankstate_target(const BankState *bs, uint16_t T, int *out_bank);
+/* ff_stack_fx of the CALL `in` in trace t, its target's bank from bs. */
+StackFx ff_call_fx(const TraceResult *t, const BankState *bs, const Z80Insn *in);

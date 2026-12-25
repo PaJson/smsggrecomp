@@ -11,6 +11,7 @@
 #define GC_MAX_FUNCS 8192
 #define GC_MAX_JT    256      /* [jump_tables] entries (more = a load error) */
 #define GC_MAX_IH    128      /* [insn_hooks] entries (more = a load error) */
+#define GC_MAX_ITEXT 32       /* [functions] inline_text entries (more = a load error) */
 #define GC_ADDR_UNSET 0xFFFFFFFFu
 /* The generated function bodies are split into this many files, <prefix>_full_00.c .. _15.c, so a build
  * compiles them at the same time. Everything that builds them lists the same files: cmake/SmsGame.cmake
@@ -25,6 +26,8 @@ typedef struct {
     bool        have_crc;
     uint32_t    crc32;
     char        mapper_kind[16];
+    int         slot2_bank;         /* [mapper] slot2_bank: the bank code in slots 0 / 1 expects in slot 2 where it
+                                       does not map one itself (-1 = not known) */
     int         crc_mask_bank;      /* [game] crc_mask_bank: a 16 KB bank the ROM check ignores (-1 = none) */
     bool        fm_unit;            /* [sound] fm_unit: FM unit attached at power-on (the ROM drives it via $F2) */
     int         full_parts;         /* function bodies in this many files (game_config_load: SMS_FULL_PARTS);
@@ -46,6 +49,8 @@ typedef struct {
     uint16_t    extra[GC_MAX_FUNCS];     int extra_count;
     uint16_t    banked[GC_MAX_FUNCS];    int banked_count;   /* flattened (addr,bank) pairs: [functions] banked = [0x67E6, 29, ...] */
     uint16_t    blacklist[GC_MAX_FUNCS]; int blacklist_count;
+    uint16_t    inline_text[GC_MAX_ITEXT]; int inline_text_count;   /* [functions] inline_text = [0x5510]: routines
+                                         that print the 0-ended text right behind their CALL and return behind it */
 
     /* [jump_tables] - computed-jump targets the static finder can't resolve:
      * an array of 16-bit LE pointer tables read straight from ROM. Parallel

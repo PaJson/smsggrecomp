@@ -531,6 +531,12 @@ static bool reset_held(void){
     return false;
 }
 
+/* port $3F (I/O control): bits 0-3 = TR / TH of port A, TR / TH of port B are inputs, bits 4-7 = their levels as
+ * outputs. Only a console sold outside Japan lets the program read those levels back (game_spec.h export_region). */
+static uint8_t g_io_ctrl = 0xFF;
+static bool g_export;
+void glue_set_export(bool on){ g_export = on; }
+
 uint8_t sms_io_in(uint8_t p){
     g_io_in_count[p]++;
     if (p < 0x40){                                       /* control / GG system ports */
@@ -559,6 +565,11 @@ uint8_t sms_io_in(uint8_t p){
         if (g_pad2 & SMS_PAD_B1)    b &= (uint8_t)~0x04;
         if (g_pad2 & SMS_PAD_B2)    b &= (uint8_t)~0x08;
         if (reset_held()) b &= (uint8_t)~0x10;           /* the console's Reset button (test env) */
+        if (g_export){                                   /* pins that are outputs (bit = 0 in $3F) read as their level */
+            if (!(g_io_ctrl & 0x02)) b = (uint8_t)((b & ~0x40) | ((g_io_ctrl & 0x20) << 1));     /* TH of port A */
+            if (!(g_io_ctrl & 0x08)) b = (uint8_t)((b & ~0x80) | (g_io_ctrl & 0x80));            /* TH of port B */
+            if (!(g_io_ctrl & 0x04)) b = (uint8_t)((b & ~0x08) | ((g_io_ctrl & 0x40) >> 3));     /* TR of port B */
+        }
         return b;                                        /* bit6/7 TH: not pressed */
     } else {
         uint8_t b = 0xFF;                                /* $DC */
@@ -570,6 +581,7 @@ uint8_t sms_io_in(uint8_t p){
         if (g_pad1 & SMS_PAD_B2)    b &= (uint8_t)~0x20;
         if (g_pad2 & SMS_PAD_UP)    b &= (uint8_t)~0x40;
         if (g_pad2 & SMS_PAD_DOWN)  b &= (uint8_t)~0x80;
+        if (g_export && !(g_io_ctrl & 0x01)) b = (uint8_t)((b & ~0x20) | ((g_io_ctrl & 0x10) << 1));   /* TR of port A */
         return b;
     }
 }
@@ -578,6 +590,7 @@ void sms_io_out(uint8_t p, uint8_t v){
     g_io_out_count[p]++;
     if (p < 0x40){                                       /* memory / GG system / IO control */
         if (g_is_gg && p == 0x06) psg_write_stereo(v);   /* GG stereo routing register */
+        if (!g_is_gg && (p & 1)) g_io_ctrl = v;          /* $3F: direction and level of the TH / TR pins */
         return;                                          /* $3E mem-control etc.: not modelled */
     }
     if (p < 0x80){                                       /* PSG data ($40-$7F, canonically $7F) */
@@ -1547,6 +1560,7 @@ void glue_init(bool is_gg, uint64_t frame_limit){
     fm_reset();                          /* YM2413 (only audible if the game enables it via $F2) */
     g_psg_cyc = 0;
     g_pad1 = g_pad2 = 0;                  /* controllers idle */
+    g_io_ctrl = 0xFF;
     g_nmi_req = g_pause_held = false;
     g_hybrid_cyc = g_hybrid_calls = 0;
     glue_diff_init();                    /* differential harness (env-gated, no-op unless SMS_DIFF_ADDR) */

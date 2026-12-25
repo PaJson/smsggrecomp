@@ -189,6 +189,8 @@ int main(int argc, char **argv){
     }
 
     ff_set_inline_text(cfg.inline_text, cfg.inline_text_count);
+    for (int k=0;k<TC_KINDS;k++) ff_set_table_calls((TableCallKind)k, cfg.table_call[k], cfg.table_call_count[k]);
+    ff_set_table_counts(cfg.jt_addr, cfg.jt_bank, cfg.jt_count, cfg.jt_n);
     ff_set_slot2_bank(cfg.slot2_bank);
     ff_discover(&rom, &fl, cfg.blacklist, cfg.blacklist_count);
 

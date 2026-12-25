@@ -39,6 +39,12 @@ typedef struct GameSpec {
      * no unit (see ym2413.h; a game hook may still call fm_set_attached). */
     int  fm_unit;
 
+    /* [game] region = "export": the console was sold outside Japan. Its controller port returns the levels a game puts
+     * on the TH / TR pins with port $3F, a Japanese one does not, and that is how a game finds out where it runs
+     * (Wonder Boy III is "Monster World II" in Japan). Default 0: no answer (Japanese), which older games of ours
+     * use for their FM unit test. A game hook may call glue_set_export. */
+    int  export_region;
+
     /* [game] crc_mask_bank = N: a ROM that differs from the generated one only in 16 KB bank N is accepted
      * (the CRC32 is also taken with that bank filled with $FF): a ROM patch with an optional import (Phantasy
      * Star Plus: the Japanese sound driver, which another ROM supplies). 0 = none, else bank + 1. */

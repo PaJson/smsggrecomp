@@ -77,6 +77,7 @@ typedef struct {
     uint16_t skip;      /* bytes of data right behind this instruction that the callee steps over (a CALL to an
                          * inline-text routine, ff_set_inline_text): execution goes on at addr + length + skip */
     bool     no_return; /* a CALL that never comes back here (FX_KEEPS on every path): the trace ends */
+    bool     table;     /* a CALL to an inline-table routine (ff_set_table_calls): a jump through the table behind it */
 } TracedInsn;
 
 typedef struct {
@@ -93,6 +94,30 @@ typedef struct {
  * 0 and returns behind them (Ultima IV $5510 `ex (sp),hl ; call $5519 ; ex (sp),hl ; ret`). How the data
  * ends is the routine's own rule, so the config names these routines; a plain `jp PRINT` stub counts too. */
 void ff_set_inline_text(const uint16_t *addrs, int count);
+
+/* ---- jumps through a table of addresses ([functions] inline_table, hl_table, ix_table) ----
+ * Small helpers, often at a RST, that take an index in A:
+ *   TC_INLINE  the table stands right behind the CALL: `rst $20 ; dw a0, a1, ...` (Wonder Boy III $0020 reads its return
+ *              address, puts the entry in its place and returns). The CALL is a jump: nothing runs behind the table, and
+ *              the target's RET goes to the caller of the routine with the CALL.
+ *   TC_HL      HL is the table: `ld hl,TBL ; rst $08` (Ys $0008 ... `ld h,(hl) ; ld l,a ; jp (hl)`). The target's RET
+ *              comes back behind the CALL, as after every call.
+ * and tables that are stored first:
+ *   TC_IX      an object keeps the address of its table of states at (ix+d): `ld hl,TBL ; ld (ix+d),l ; ld (ix+d+1),h`,
+ *              and one dispatcher for all objects jumps through it (Wonder Boy III: d = $26, dispatcher $6667). Listed
+ *              here: d.
+ * Discovery reads the table at each such place and registers its targets. The table ends at the index's mask (`and 7`
+ * before the CALL), at the first target behind it, at known code or at the next known table; one with no such end is
+ * reported and belongs into [jump_tables]. A table listed there keeps the count given there (data right behind it can
+ * look like more entries). Some tables are counted from 1 (Ys `ld hl,$01AA ; rst $08`, the table stands at $01AC): a first
+ * entry that is no code address is left out, and a table listed from its entry 1 on is taken so.
+ * SMSREC_TABLE_LOG=1 lists all of them. */
+typedef enum { TC_INLINE = 0, TC_HL, TC_IX, TC_KINDS } TableCallKind;
+void ff_set_table_calls(TableCallKind kind, const uint16_t *addrs, int count);
+void ff_set_table_counts(const uint16_t *addrs, const int *banks, const int *counts, int n);     /* [jump_tables] */
+
+/* The bytes discovery knows to be tables of addresses (its last pass), for the map of a run (SMSREC_MAP). */
+int ff_data_range(int i, uint16_t *lo, uint16_t *hi, int *bank);      /* 0 = no more */
 
 /* ---- the usual bank of slot 2 ([mapper] slot2_bank) ----
  * Code in slots 0 / 1 that calls into slot 2 without mapping a bank itself relies on the one its callers have there.

@@ -65,6 +65,12 @@ if $CC -I $R -DSMS_TEST_GENERATE tests/stack_effects_selftest.c $R/code_generato
    "$OUT/generate_fx.exe" "$OUT/gen" >"$OUT/generate_fx.log" 2>&1; then
     t stack_effects -- $RUN -I "$OUT/gen" tests/stack_effects_selftest.c "$OUT/gen/stackfx_full.c" "$OUT/gen/stackfx_dispatch.c"
 else echo "FAIL stack_effects (generate, see $OUT/generate_fx.log)"; fails=$((fails + 1)); fi
+# ... and jumps through tables of addresses behind a RST, at HL, stored in an object (Wonder Boy III, Ys).
+if $CC -I $R -DSMS_TEST_GENERATE tests/table_calls_selftest.c $R/code_generator.c $R/function_finder.c \
+        $R/z80_decoder.c $R/rom_parser.c $R/game_config.c $R/toml.c -o "$OUT/generate_tb.exe" >"$OUT/generate_tb.build.log" 2>&1 &&
+   "$OUT/generate_tb.exe" "$OUT/gen" >"$OUT/generate_tb.log" 2>&1; then
+    t table_calls -- $RUN -I "$OUT/gen" tests/table_calls_selftest.c "$OUT/gen/tables_full.c" "$OUT/gen/tables_dispatch.c"
+else echo "FAIL table_calls (generate, see $OUT/generate_tb.log)"; fails=$((fails + 1)); fi
 t native_hooks -- -DSMS_NATIVE_HOOKS $RUN tests/native_hooks_selftest.c
 
 # SMS_SELFTEST_SKIP_GPU=1: machines without a GPU (GitHub's Windows runners: with Microsoft's software

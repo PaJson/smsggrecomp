@@ -23,5 +23,12 @@ int main(int argc,char **argv){
             }
         }
     }
-    remove(argv[1]);puts("banked ROM, fixed 1KiB, RAM mirrors, odd ROM sizes and reload pass");return 0;
+    /* a game's region test: the TH pins as outputs (port $3F) read back in $DD only on a console sold outside Japan */
+    for(int e=0;e<2;e++){
+        glue_set_export(e!=0);
+        sms_io_out(0x3f,0xf5);if((sms_io_in(0xdd)&0xc0)!=0xc0)return 1;
+        sms_io_out(0x3f,0x15);if((sms_io_in(0xdd)&0xc0)!=(e?0:0xc0))return 1;
+        sms_io_out(0x3f,0xff);if(sms_io_in(0xdd)!=0xff||sms_io_in(0xdc)!=0xff)return 1;
+    }
+    remove(argv[1]);puts("banked ROM, fixed 1KiB, RAM mirrors, odd ROM sizes, reload and the region pins pass");return 0;
 }

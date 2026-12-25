@@ -49,6 +49,12 @@ bool game_config_load(const char *path, GameConfig *out){
         d = toml_string_in(game,"rom");         if (d.ok){ copy_str(out->rom_path,sizeof(out->rom_path),d.u.s); free(d.u.s); }
         d = toml_string_in(game,"platform");      if (d.ok){ out->platform = (strcmp(d.u.s,"gg")==0)?SMS_PLATFORM_GG:SMS_PLATFORM_SMS; free(d.u.s); }
         d = toml_int_in(game,"crc_mask_bank");    if (d.ok) out->crc_mask_bank=(int)d.u.i;
+        d = toml_string_in(game,"region");
+        if (d.ok){
+            out->export_region = strcmp(d.u.s,"export")==0;
+            if (!out->export_region && strcmp(d.u.s,"japan")){ fprintf(stderr,"[cfg] [game] region = \"%s\": export or japan\n", d.u.s); free(d.u.s); toml_free(root); return false; }
+            free(d.u.s);
+        }
         d = toml_int_in(game,"crc32");            if (d.ok){ out->have_crc=true; out->crc32=(uint32_t)d.u.i; }
     }
 
@@ -89,6 +95,16 @@ bool game_config_load(const char *path, GameConfig *out){
         }
     }
     load_int_array(fn, "inline_text", out->inline_text, &out->inline_text_count, GC_MAX_ITEXT);
+    for (int k=0;k<3;k++){
+        static const char *const keys[3] = { "inline_table", "hl_table", "ix_table" };   /* TableCallKind */
+        const char *key = keys[k];
+        toml_array_t *ta = fn ? toml_array_in(fn, key) : NULL;
+        if (ta && toml_array_nelem(ta) > GC_MAX_TCALL){
+            fprintf(stderr,"[cfg] [functions] %s has %d entries, the limit is %d (GC_MAX_TCALL)\n", key, toml_array_nelem(ta), GC_MAX_TCALL);
+            toml_free(root); return false;
+        }
+        load_int_array(fn, key, out->table_call[k], &out->table_call_count[k], GC_MAX_TCALL);
+    }
 
     toml_table_t *jt = toml_table_in(root, "jump_tables");
     if (jt){

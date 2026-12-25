@@ -332,6 +332,10 @@ static bool tr_no_return(uint16_t a){
     for (int i=0;i<G_TR->insn_count;i++) if (G_TR->insns[i].addr==a) return G_TR->insns[i].no_return;
     return false;
 }
+static bool tr_table_call(uint16_t a){
+    for (int i=0;i<G_TR->insn_count;i++) if (G_TR->insns[i].addr==a) return G_TR->insns[i].table;
+    return false;
+}
 /* Instruction k can continue at addr+len (no transfer, not-taken jp/jr/djnz/ret cc, a call's
  * return, halt) but the next emitted instruction is not that address (overlapping decode or the
  * trace stopped): the emitter must jump there explicitly. A single block-I/O insn stopped at an
@@ -730,6 +734,8 @@ static void emit_call_target(FILE *o, const Z80Insn *in, uint16_t ret, const cha
         snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 2) return; if (s->sp != (uint16_t)(_csp + 2)) sms_call_unbalanced(0x%04X);", at);
     else if (fx.kind==FX_LEAVES)
         snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != (uint16_t)(_csp - %d)) sms_call_unbalanced(0x%04X);", 2*fx.words, at);
+    else if (tr_table_call(at))          /* its RET went to the table's entry: that word is still there, just below SP */
+        snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); call_by_address(sms_read16((uint16_t)(s->sp - 2))); return;", at);
     else if (tr_no_return(at))
         snprintf(after,sizeof after,"if ((int16_t)(s->sp - _csp) > 0) return; if (s->sp != _csp) sms_call_unbalanced(0x%04X); call_by_address(0x%04X); return;", at, ret);
     else
@@ -1214,6 +1220,7 @@ static void write_layout(const char *path, const char *pfx, const GameConfig *cf
     if (cfg->hook_on_frame_pre[0])  fprintf(l," .on_frame_pre=%s,\n", cfg->hook_on_frame_pre);
     if (cfg->hook_on_frame_post[0]) fprintf(l," .on_frame_post=%s,\n", cfg->hook_on_frame_post);
     if (cfg->fm_unit) fprintf(l," .fm_unit=1,\n");
+    if (cfg->export_region) fprintf(l," .export_region=1,\n");
     if (cfg->crc_mask_bank >= 0 && (size_t)(cfg->crc_mask_bank + 1) * 0x4000 <= rom->size){
         uint32_t c = 0xFFFFFFFFu;
         for (size_t i = 0; i < rom->size; ++i){
@@ -1358,6 +1365,27 @@ static void reach(const FuncList *fl, const char *buf, const long *off, const in
     free(ej); free(cnt); free(adj); free(pos); free(first_at); free(next_at); free(work); free(ht);
 }
 
+/* SMSREC_MAP=<file>: what of the ROM became code, for finding code nobody found (a front end's tool compares it with the
+ * code banks). Lines "C bank addr length" (an instruction of a written function), "R bank addr nn" (it names the address
+ * nn as data or loads it), "T bank from to" (a table of addresses, to = behind it). */
+static void write_map(const char *path, const SmsRom *rom, const FuncList *fl, const uint8_t *keep, uint16_t *ents){
+    FILE *f=fopen(path,"w");
+    if (!f){ fprintf(stderr,"[cg_emit] cannot write %s\n", path); return; }
+    for (int i=0;i<fl->count;i++){
+        const FuncEntry *e=&fl->items[i];
+        if (!e->is_entry || !keep[i]) continue;
+        TraceResult tr; trace_function(rom, e->addr, e->bank, ents, ff_visible_entries(fl,e->addr,e->bank,ents,fl->count), &tr);
+        for (int k=0;k<tr.insn_count;k++){
+            const Z80Insn *in=&tr.insns[k].insn; uint16_t a=tr.insns[k].addr; int b=a>>14==e->addr>>14 && e->bank>=0 ? e->bank : a>>14;
+            fprintf(f,"C %d %04X %d\n", b, a, in->length+tr.insns[k].skip);
+            if (in->imm_bits==16 && in->cf==Z80_CF_NONE) fprintf(f,"R %d %04X %04X\n", b, a, in->imm);
+        }
+        trace_free(&tr);
+    }
+    uint16_t lo, hi; int b;
+    for (int i=0; ff_data_range(i,&lo,&hi,&b); i++) fprintf(f,"T %d %04X %04X\n", b, lo, hi);
+    fclose(f);
+}
 void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg, const char *out_dir){
     G_FL = fl;
     G_GAPS = 0; memset(G_IH_USED, 0, sizeof G_IH_USED);   /* per call (the self-test emits twice) */
@@ -1412,6 +1440,7 @@ void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg, const
         keepj[j] = keep[eidx[j]];
         if (keepj[j]){ kept++; gaps += egaps[j]; } else dropped += off[j+1] - off[j];
     }
+    if (getenv("SMSREC_MAP")) write_map(getenv("SMSREC_MAP"), rom, fl, keep, ents);
     if (kept < m && getenv("SMSREC_DROP_LOG"))
         for (int j=0;j<m;j++)
             if (!keepj[j]) printf("[cg_emit] dropped %s (%ld bytes of C): nothing reachable refers to it\n",

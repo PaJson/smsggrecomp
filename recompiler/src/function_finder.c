@@ -73,7 +73,7 @@ static void labels_add(TraceResult *t, uint16_t a){
         t->labels=(uint16_t*)realloc(t->labels,(size_t)t->label_cap*sizeof(uint16_t)); }
     t->labels[t->label_count++]=a;
 }
-static bool insns_have(TraceResult *t, uint16_t a){
+static bool insns_have(const TraceResult *t, uint16_t a){
     for (int i=0;i<t->insn_count;i++) if (t->insns[i].addr==a) return true;
     return false;
 }
@@ -81,7 +81,7 @@ static void insns_add(TraceResult *t, uint16_t a, const Z80Insn *in){
     if (t->insn_count==t->insn_cap){ t->insn_cap=t->insn_cap?t->insn_cap*2:64;
         t->insns=(TracedInsn*)realloc(t->insns,(size_t)t->insn_cap*sizeof(TracedInsn)); }
     t->insns[t->insn_count].addr=a; t->insns[t->insn_count].insn=*in;
-    t->insns[t->insn_count].skip=0; t->insns[t->insn_count].no_return=false; t->insn_count++;
+    t->insns[t->insn_count].skip=0; t->insns[t->insn_count].no_return=t->insns[t->insn_count].table=false; t->insn_count++;
 }
 static bool is_entry_addr(const uint16_t *entries,int n,uint16_t a){
     for (int i=0;i<n;i++) if (entries[i]==a) return true;
@@ -171,6 +171,8 @@ static void bank_set(BankState *bs, int slot){
     if (bs->a_known >= 0){ bs->slot[slot] = bs->a_known; bs->known[slot] = true; }
     else                   bs->known[slot] = false;       /* runtime-determined: defer */
 }
+static int g_slot2_bank = -1;                /* [mapper] slot2_bank: see function_finder.h */
+void ff_set_slot2_bank(int bank){ g_slot2_bank = bank; }
 /* Pager registry: functions whose straight-line effect (entered with A=bank) is
  * one or more Sega mapper writes `ld ($FFFD/E/F),a`, mapping a value into a slot.
  * The bank-multiplexed dispatch idiom `ld a,bank ; call pager ; call $8xxx` sets
@@ -181,8 +183,10 @@ static void bank_set(BankState *bs, int slot){
  * CONSTANT (A was reloaded, e.g. rst $08 does slot0<-0) or AFFINE A+delta (e.g.
  * rst $10 does slot1<-A+1, slot2<-A+2; $2078 does slot2<-A). A pager can write
  * multiple slots. Mis-modeling this (assuming slot<-A verbatim) seeds wrong-bank
- * variants -> miscompiles, so the transform is tracked precisely. */
-typedef enum { PG_CONST, PG_AFFINE } PagerMode;
+ * variants -> miscompiles, so the transform is tracked precisely.
+ * PG_UNKNOWN: it writes a value from memory, e.g. the bank a push-bank helper kept (Wonder Boy III $1036): what the
+ * caller had mapped is gone. Only for slot 2 of a game with a usual bank there ([mapper] slot2_bank). */
+typedef enum { PG_CONST, PG_AFFINE, PG_UNKNOWN } PagerMode;
 static struct {
     uint16_t addr; int n;
     struct { int slot; PagerMode mode; int val; } eff[3];   /* val = const, or affine delta */
@@ -242,17 +246,15 @@ void bankstate_step(BankState *bs, const TracedInsn *cur, const TracedInsn *prev
                 int sl=g_pager[pi].eff[e].slot;
                 if (g_pager[pi].eff[e].mode==PG_CONST){
                     bs->slot[sl]=g_pager[pi].eff[e].val & 0xFF; bs->known[sl]=true;
-                } else if (bs->a_known>=0){
+                } else if (g_pager[pi].eff[e].mode==PG_AFFINE && bs->a_known>=0){
                     bs->slot[sl]=(bs->a_known + g_pager[pi].eff[e].val) & 0xFF; bs->known[sl]=true;
                 } else {
-                    bs->known[sl]=false;     /* affine but A unknown: defer */
+                    bs->known[sl]=false;     /* unknown, or affine but A unknown: defer */
                 }
             }
         }
     }
 }
-static int g_slot2_bank = -1;                /* [mapper] slot2_bank: see function_finder.h */
-void ff_set_slot2_bank(int bank){ g_slot2_bank = bank; }
 bool bankstate_target(const BankState *bs, uint16_t T, int *out_bank){
     if (T >= 0xC000) return false;           /* RAM, not code */
     int slot = T >> 14;
@@ -278,6 +280,31 @@ static int g_itext_n;
 void ff_set_inline_text(const uint16_t *addrs, int count){
     g_itext_n = count < 0 ? 0 : count > MAX_INLINE_TEXT ? MAX_INLINE_TEXT : count;
     for (int i=0;i<g_itext_n;i++) g_itext[i]=addrs[i];
+}
+/* ---- jumps through a table of addresses ([functions] inline_table, hl_table, ix_table): see function_finder.h ---- */
+#define MAX_TABLE_CALL 16
+static uint16_t g_tcall[TC_KINDS][MAX_TABLE_CALL];
+static int g_tcall_n[TC_KINDS];
+void ff_set_table_calls(TableCallKind kind, const uint16_t *addrs, int count){
+    g_tcall_n[kind] = count < 0 ? 0 : count > MAX_TABLE_CALL ? MAX_TABLE_CALL : count;
+    for (int i=0;i<g_tcall_n[kind];i++) g_tcall[kind][i]=addrs[i];
+}
+#define MAX_TABLE_COUNT 256
+static struct { uint16_t addr; int bank, count; } g_tcount[MAX_TABLE_COUNT];     /* tables whose length is known */
+static int g_tcount_n;
+void ff_set_table_counts(const uint16_t *addrs, const int *banks, const int *counts, int n){
+    for (g_tcount_n=0; g_tcount_n<n && g_tcount_n<MAX_TABLE_COUNT; g_tcount_n++){
+        g_tcount[g_tcount_n].addr=addrs[g_tcount_n]; g_tcount[g_tcount_n].count=counts[g_tcount_n];
+        g_tcount[g_tcount_n].bank=banks[g_tcount_n]>=0 ? banks[g_tcount_n] : addrs[g_tcount_n]>>14;
+    }
+}
+static int table_count_given(uint16_t base, int bank){       /* 0 = not given */
+    for (int i=0;i<g_tcount_n;i++) if (g_tcount[i].addr==base && g_tcount[i].bank==bank) return g_tcount[i].count;
+    return 0;
+}
+static bool is_table_call(TableCallKind kind, uint16_t T){
+    for (int i=0;i<g_tcall_n[kind];i++) if (g_tcall[kind][i]==T) return true;
+    return false;
 }
 /* The instruction at `a`, read under `bank` for its slot. */
 static bool rom_insn(const SmsRom *rom, uint16_t a, int bank, Z80Insn *in){
@@ -410,6 +437,7 @@ static int fx_step(const SmsRom *rom, FxState *s, int fslot, int bank, uint16_t 
         for (int p=0;p<6;p++) s->rg[p]=SY_ANY;
         if (!in.has_target) return FXO_UNKNOWN;
         int ts=in.target>>14;
+        if (is_table_call(TC_INLINE, in.target)) return FXO_UNKNOWN;             /* a computed jump */
         if (is_inline_text(rom, in.target)){
             int len=inline_text_len(rom, next, fx_bank(slot,fslot,bank,s->mapped));
             if (len<0) return FXO_UNKNOWN;
@@ -520,32 +548,53 @@ static void detect_pager(const TraceResult *tr, uint16_t start){
     struct { int slot; PagerMode mode; int val; } eff[3]; int neff=0;
     bool reached_ret = false;     /* a pager's writes are only its effect if it then simply returns */
     bool unknown = false;         /* A was overwritten by something unmodelled (until a constant load) */
+    int cur = -1;                 /* A = the bank this slot had at the start (`ld a,($FFFF)` or its copy in RAM, $DFFF) */
+    struct { bool af, is_const, unknown; int cval, delta, cur; } st[8]; int sp=0;    /* the words it pushed: A's value, or another register */
     for (int guard=0; guard<32; guard++){
         const Z80Insn *in = tr_insn_at(tr, a);
         if (!in || in->prefix!=Z80_PFX_NONE) break;
         uint8_t op=in->opcode;
-        if (in->cf == Z80_CF_RET){ reached_ret = true; break; }
+        if (in->cf == Z80_CF_RET){ reached_ret = true; break; }        /* (Ultima IV $07CE leaves the old bank on the stack) */
         if (op==0x32){                                       /* ld (nn),a (A preserved) */
             int slot = in->imm==0xFFFD?0 : in->imm==0xFFFE?1 : in->imm==0xFFFF?2 : -1;
-            if (slot>=0 && unknown) { neff = 0; break; }     /* a mapper write of an unknown value: no pager */
+            if (slot>=0 && cur==slot){                       /* the old bank is back: what it mapped before was not for good */
+                int m=0; for (int e=0;e<neff;e++) if (eff[e].slot!=slot) eff[m++]=eff[e];
+                neff=m; a=(uint16_t)(a+in->length); continue;
+            }
+            if (slot>=0 && unknown && !(slot==2 && g_slot2_bank>=0)) { neff = 0; break; }   /* an unknown value: no pager */
             if (slot>=0 && neff<3){
                 eff[neff].slot=slot;
-                eff[neff].mode=is_const?PG_CONST:PG_AFFINE;
+                eff[neff].mode=unknown?PG_UNKNOWN:is_const?PG_CONST:PG_AFFINE;
                 eff[neff].val =is_const?(cval&0xFF):(delta&0xFF);
                 neff++;
             }
         }
-        else if (op==0x3E){ is_const=true; cval=(uint8_t)in->imm; unknown=false; }   /* ld a,n   */
-        else if (op==0x3C){ if(is_const)cval++; else delta++; }       /* inc a    */
-        else if (op==0x3D){ if(is_const)cval--; else delta--; }       /* dec a    */
-        else if (op==0xAF||op==0x97){ is_const=true; cval=0; unknown=false; }        /* xor a / sub a */
+        else if (op==0xC5||op==0xD5||op==0xE5||op==0xF5){     /* push: Wonder Boy III $1023 `push hl ; push af ; (keeps the */
+            if (sp==8) break;                                 /* old bank in a list) ; pop af ; ld ($FFFF),a ; pop hl ; ret` */
+            st[sp].af=op==0xF5; st[sp].is_const=is_const; st[sp].unknown=unknown; st[sp].cval=cval; st[sp].cur=cur; st[sp++].delta=delta;
+        }
+        else if (op==0xC1||op==0xD1||op==0xE1||op==0xF1){     /* pop (below its own words: not a plain helper) */
+            if (sp==0) break;
+            sp--;
+            if (op==0xF1){
+                unknown=!st[sp].af || st[sp].unknown; is_const=st[sp].af && st[sp].is_const;
+                cval=st[sp].cval; delta=unknown ? 0 : st[sp].delta; cur=st[sp].af ? st[sp].cur : -1;
+            }
+        }
+        else if (op==0x3A && ((in->imm>=0xFFFD && in->imm<=0xFFFF) || (in->imm>=0xDFFD && in->imm<=0xDFFF))){
+            cur=in->imm & 3; cur--; unknown=true; is_const=false; delta=0;          /* ...D / ...E / ...F = slot 0 / 1 / 2 */
+        }
+        else if (op==0x3E){ is_const=true; cval=(uint8_t)in->imm; unknown=false; cur=-1; }   /* ld a,n   */
+        else if (op==0x3C){ if(is_const)cval++; else delta++; cur=-1; }       /* inc a    */
+        else if (op==0x3D){ if(is_const)cval--; else delta--; cur=-1; }       /* dec a    */
+        else if (op==0xAF||op==0x97){ is_const=true; cval=0; unknown=false; cur=-1; }        /* xor a / sub a */
         else if (op==0xA7||op==0xB7){ /* and a / or a: A value unchanged */ }
         else {
             if (in->cf != Z80_CF_NONE) break;                /* left the fall-through path */
             /* A overwritten by something not modelled (ld a,(nn) / ld a,r / pop af ...): unknown until a
                constant load. Golvellius Plus `Enter16: ld a,($FFFF) ; ld (SavedBank),a ; ld a,16 ;
                ld ($FFFF),a ; ret` saves the bank, then maps a constant one: a pager for bank 16. */
-            if (insn_clobbers_a(in)) { unknown = true; is_const = false; delta = 0; }
+            if (insn_clobbers_a(in)) { unknown = true; is_const = false; delta = 0; cur = -1; }
         }
         a = (uint16_t)(a + in->length);
     }
@@ -1249,6 +1298,10 @@ static void mark_data(uint16_t lo, uint16_t hi, int bank){
         g_data_iv[g_data_iv_n].bank=bank; g_data_iv_n++;
     }
 }
+int ff_data_range(int i, uint16_t *lo, uint16_t *hi, int *bank){
+    if (i<0 || i>=g_data_iv_n) return 0;
+    *lo=g_data_iv[i].lo; *hi=g_data_iv[i].hi; *bank=g_data_iv[i].bank; return 1;
+}
 static bool in_data_iv(uint16_t a, int bank){
     for (int i=0;i<g_data_iv_n;i++)
         if (a>=g_data_iv[i].lo && a<g_data_iv[i].hi &&
@@ -1325,6 +1378,10 @@ void trace_function(const SmsRom *rom, uint16_t start, int bank,
         if ((in.cf==Z80_CF_CALL || in.cf==Z80_CF_CALL_COND) && in.has_target){
             uint16_t pc2;
             TracedInsn *me=&out->insns[out->insn_count-1];
+            if (is_table_call(TC_INLINE, in.target)){         /* a jump through the table behind the CALL */
+                me->no_return=me->table=true;
+                continue;
+            }
             if (is_inline_text(rom, in.target)){              /* the text behind the CALL is no code */
                 int len=inline_text_len(rom, (uint16_t)(pc+in.length), slot_bank);
                 if (len<0){ out->truncated=true; trunc_log(start,bank,pc,"inline text without an end"); continue; }
@@ -1680,6 +1737,99 @@ static int ff_seed_jt(const SmsRom *rom, FuncList *fl, const TraceResult *t, int
     return seeded;
 }
 
+/* ---- jumps through a table that a helper or an object's dispatcher makes (ff_set_table_calls) ---- */
+static struct { uint16_t base; int bank; } g_tbase[512];      /* the tables seen so far: one ends where the next begins */
+static int g_tbase_n;
+static bool is_table_base(uint16_t a, int bank){
+    for (int i=0;i<g_tbase_n;i++) if (g_tbase[i].base==a && g_tbase[i].bank==bank) return true;
+    return false;
+}
+/* (insn_writes_rp is careful about DD / FD: of those only `ld h,(ix+d)` and `ld l,(ix+d)` write HL) */
+static bool insn_writes_hl(const Z80Insn *in){
+    if (in->prefix==Z80_PFX_DD || in->prefix==Z80_PFX_FD) return in->opcode==0x66 || in->opcode==0x6E;
+    return insn_writes_rp(in,2);
+}
+/* Before insn k: HL's constant (`ld hl,nn` and nothing after it that writes HL): 1; 0 = HL is something else; -1 = it is
+ * set before a jump to this code (the jump is looked at itself, table_jump_kind). */
+static int table_hl(const TraceResult *t, int k, uint16_t *hl){
+    uint16_t exp=t->insns[k].addr;
+    for (int i=k-1; i>=0; i--){
+        const TracedInsn *c=&t->insns[i];
+        if ((uint16_t)(c->addr+c->insn.length+c->skip)!=exp || c->insn.cf==Z80_CF_JUMP || c->insn.cf==Z80_CF_RET) return -1;
+        if (insn_writes_hl(&c->insn)){
+            if (c->insn.prefix!=Z80_PFX_NONE || c->insn.opcode!=0x21) return 0;
+            *hl=c->insn.imm; return 1;
+        }
+        exp=c->addr;
+    }
+    return -1;
+}
+/* The code at `a` (read under `bank` for its slot): `ld (ix+d),l ; ld (ix+d+1),h` with a listed d, or a call of a routine
+ * that takes the table in HL; TC_KINDS = neither. */
+static int table_use_at(const SmsRom *rom, uint16_t a, int bank){
+    Z80Insn in, i2;
+    if (!rom_insn(rom,a,bank,&in)) return TC_KINDS;
+    if (in.cf==Z80_CF_CALL && in.has_target && is_table_call(TC_HL,in.target)) return TC_HL;
+    if (in.prefix==Z80_PFX_DD && in.opcode==0x75 && is_table_call(TC_IX,(uint8_t)in.disp) &&
+        rom_insn(rom,(uint16_t)(a+in.length),bank,&i2) && i2.prefix==Z80_PFX_DD && i2.opcode==0x74 && (uint8_t)i2.disp==(uint8_t)(in.disp+1)) return TC_IX;
+    return TC_KINDS;
+}
+/* Before insn k: the last write of A is `and n` with n = 2^x - 1: the table has n + 1 entries at most; 0 = not so. */
+static int table_mask(const TraceResult *t, int k){
+    uint16_t exp=t->insns[k].addr;
+    for (int i=k-1; i>=0; i--){
+        const TracedInsn *c=&t->insns[i]; int n=c->insn.imm&0xFF;
+        if ((uint16_t)(c->addr+c->insn.length+c->skip)!=exp) return 0;
+        if (c->insn.prefix==Z80_PFX_NONE && c->insn.opcode==0xE6) return (n&(n+1))==0 ? n+1 : 0;
+        if (insn_writes_rp(&c->insn,3)) return 0;
+        exp=c->addr;
+    }
+    return 0;
+}
+static int seed_table_call(const SmsRom *rom, FuncList *fl, const TraceResult *t, int k, const BankState *bs,
+                           TableCallKind kind, const uint16_t *bl, int bln){
+    static int log=-1; if (log<0){ const char *e=getenv("SMSREC_TABLE_LOG"); log = e && *e && *e!='0'; }
+    uint16_t at=t->insns[k].addr, base=(uint16_t)(at+t->insns[k].insn.length);
+    int hl = kind==TC_INLINE ? 1 : table_hl(t,k,&base);
+    if (hl<=0){
+        if (hl==0 || log) printf("[SmsRecomp] table at %04X: HL is %s\n", at, hl ? "set before a jump to it" : "no constant (list the table in [jump_tables])");
+        return 0;
+    }
+    int tslot=base>>14, tbank, limit=kind==TC_IX ? 0 : table_mask(t,k), n=0;
+    if (base>=0xC000 || !bankstate_target(bs,base,&tbank)) return 0;      /* in RAM, or slot 2 of an unknown bank */
+    if (tbank<0) tbank=tslot;
+    int given=table_count_given(base,tbank);
+    if (!given && kind==TC_HL && (given=table_count_given((uint16_t)(base+2),tbank))!=0) base=(uint16_t)(base+2);      /* counted from 1 */
+    if (given) limit=given;
+    else if (kind==TC_HL && (rom_read_offset(rom,rom_z80_to_offset(rom,(uint16_t)(base+1),tbank))>=0xC0)){ base=(uint16_t)(base+2); if (limit) limit--; }
+    if (!is_table_base(base,tbank) && g_tbase_n<(int)(sizeof g_tbase/sizeof g_tbase[0])){ g_tbase[g_tbase_n].base=base; g_tbase[g_tbase_n++].bank=tbank; }
+    bool own = tslot==(t->start>>14) && tbank==(t->bank>=0 ? t->bank : tslot);     /* the table is in this routine's bank */
+    uint16_t T[JT_HARDCAP], min_fwd=0xFFFF; const char *end=NULL;
+    for (; n<JT_HARDCAP && !end; n++){
+        uint16_t a=(uint16_t)(base+2*n), b=(uint16_t)(a+1);
+        if (limit && n>=limit) end=given ? "the count given" : "the index's mask";
+        else if ((b>>14)!=tslot) end="the bank's end";
+        else if (b>=min_fwd) end="its first target";
+        else if (n && (is_table_base(a,tbank) || is_table_base(b,tbank))) end="the next table";
+        else if (n && (funclist_has_code(fl,a,tbank) || funclist_has_code(fl,b,tbank) || (own && (insns_have(t,a) || insns_have(t,b))))) end="known code";
+        else {
+            T[n]=(uint16_t)(rom_read_offset(rom,rom_z80_to_offset(rom,a,tbank)) | rom_read_offset(rom,rom_z80_to_offset(rom,b,tbank))<<8);
+            if (T[n]>=0xC000) end="an entry that is no code address";
+            else { if ((T[n]>>14)==tslot && T[n]>base && T[n]<min_fwd) min_fwd=T[n]; continue; }
+        }
+        break;
+    }
+    int seeded=0;
+    for (int e=0;e<n;e++){
+        int b;
+        if (in_blacklist(bl,bln,T[e]) || !bankstate_target(bs,T[e],&b)) continue;
+        if (ff_ref(fl,T[e],b,FUNC_SRC_TABLE)) seeded++;
+    }
+    mark_data(base, (uint16_t)(base+2*n), tbank);
+    if (log || !end) printf("[SmsRecomp] table at %04X: %04X bank %d, %d entries, %s%s\n", at, base, tbank, n, end?"ends at ":"NO END FOUND", end?end:"");
+    return seeded;
+}
+
 /* ---- RAM dispatch-vector discovery ----
  * Sonic's engine installs per-state handler addresses into fixed RAM slots and
  * dispatches indirectly: `ld hl,IMM ; ld (slot),hl` to install, then `ld hl,
@@ -1799,6 +1949,8 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
     int vec_seeded = 0;
     int isl_seeded = 0;
     g_disp_slot_n = 0;          /* dispatch slots accumulate monotonically below */
+    g_tbase_n = 0;              /* and the tables of table calls */
+    int tc_seeded = 0;
     g_pager_n = 0;              /* pager registry accumulates monotonically below */
     for (int i=0;i<fl->count;i++) fl->items[i].root = true;   /* vectors, game.toml, the manifest */
     bool changed = true;
@@ -1880,6 +2032,14 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                         ff_ref(fl,rc,rb,FUNC_SRC_JUMP))
                         changed=true;
                 }
+                /* an object's table of states is stored here, or a jump leads to that code / to a call with a table in HL */
+                if (g_tcall_n[TC_IX] || g_tcall_n[TC_HL]){
+                    bool jump = (in->cf==Z80_CF_JUMP || in->cf==Z80_CF_JUMP_COND) && in->has_target && in->target>>14==tr.insns[k].addr>>14;
+                    uint16_t a = jump ? in->target : tr.insns[k].addr; int own = a>>14==start>>14 && bank>=0 ? bank : a>>14;
+                    int kind = jump || in->cf==Z80_CF_NONE ? table_use_at(rom, a, own) : TC_KINDS;
+                    int s = kind==TC_KINDS ? 0 : seed_table_call(rom, fl, &tr, k, &bs, kind, blacklist, blacklist_count);
+                    if (s>0){ tc_seeded += s; changed=true; }
+                }
                 bool is_call = (in->cf==Z80_CF_CALL || in->cf==Z80_CF_CALL_COND);
                 /* only the `visible` entries ff_visible_entries wrote: the rest of the array holds
                  * stale addresses from other functions / uninitialised memory (made the order of
@@ -1902,6 +2062,10 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                 }
                 uint8_t src = is_call ? FUNC_SRC_CALL : FUNC_SRC_JUMP;
                 if (ff_ref(fl,T,tbank,src)) changed=true;
+                if (is_call) for (int kind=TC_INLINE; kind<=TC_HL; kind++) if (is_table_call(kind,T)){
+                    int s = seed_table_call(rom, fl, &tr, k, &bs, kind, blacklist, blacklist_count);
+                    if (s>0){ tc_seeded += s; changed=true; }
+                }
                 /* the callee keeps its return address and jumps to it later: an entry of its own */
                 if (is_call && ff_stack_fx(rom, T, tbank).kind==FX_KEEPS){
                     uint16_t ret=(uint16_t)(tr.insns[k].addr + in->length); int rb;
@@ -1918,6 +2082,8 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
     if (g_data_iv_n || jt_seeded)
         printf("[SmsRecomp] auto jump-tables: %d table(s), %d target(s) seeded\n",
                g_data_iv_n, jt_seeded);
+    if (g_tbase_n)
+        printf("[SmsRecomp] table calls: %d table(s), %d target(s) seeded\n", g_tbase_n, tc_seeded);
     if (g_disp_slot_n || vec_seeded)
         printf("[SmsRecomp] RAM dispatch vectors: %d slot(s), %d handler(s) seeded\n",
                g_disp_slot_n, vec_seeded);

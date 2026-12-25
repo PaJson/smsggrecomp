@@ -97,6 +97,9 @@ enum {
  * SDL host refreshes these from the keyboard each frame; headless runs leave
  * them 0, so the ports read idle. */
 void     glue_set_pad1(uint8_t pressed);
+/* The region a game sees when it tests the controller port (game_spec.h export_region): true = a console sold outside
+ * Japan. The runner sets it from game.toml before on_post_reset. */
+void     glue_set_export(bool on);
 void     glue_set_pad2(uint8_t pressed);
 
 /* Headless scripted input: when set, the runner calls this once per completed

@@ -46,6 +46,7 @@ typedef void (*HudPageDraw)(uint32_t *fb, int w, int h, int x0, int y0, int x1, 
 void hud_add_page(const char *name, HudPageDraw draw, void (*key)(int key));
 void hud_add_map_page(const char *name, HudPageDraw draw, void (*key)(int key), int (*back)(void));
 void hud_set_page_back(const char *name, int (*back)(void));
+void hud_show_page(const char *name, bool on);        /* off: the page is not listed, e.g. until an option is on (any time) */
 void hud_add_option_page(const char *name, const HudOption *opts, int n);
 bool hud_preview(void);   /* inside draw: only shown beside the list (leave out the key hints) */
 /* Order of the list by page name ("GAMEPLAY" = hud_set_options); pages not named keep their order

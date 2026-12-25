@@ -97,6 +97,7 @@ static bool is_entry_addr(const uint16_t *entries,int n,uint16_t a){
  * apply it whenever a frame register is written. When A's value is not
  * statically determinable at a frame-register write, the slot bank becomes
  * runtime-determined and its targets are deferred to call_by_address. */
+static int entry_slot2(uint16_t addr, int bank);
 void bankstate_init(BankState *bs, uint16_t entry, int entry_bank){
     bs->slot[0]=0;     bs->slot[1]=1;     bs->slot[2]=2;
     bs->known[0]=true; bs->known[1]=true; bs->known[2]=false;
@@ -112,6 +113,8 @@ void bankstate_init(BankState *bs, uint16_t entry, int entry_bank){
         bs->slot[es]  = entry_bank >= 0 ? entry_bank : es;
         bs->known[es] = true;
     }
+    int s2 = es < 2 ? entry_slot2(entry, entry_bank) : -1;
+    if (s2 >= 0){ bs->slot[2] = s2; bs->known[2] = true; }
 }
 /* True if `in` overwrites A with a value we don't model below (so A's tracked
  * value must drop to unknown). ld a,#n / inc a / dec a / xor a / sub a / and a /
@@ -173,6 +176,33 @@ static void bank_set(BankState *bs, int slot){
 }
 static int g_slot2_bank = -1;                /* [mapper] slot2_bank: see function_finder.h */
 void ff_set_slot2_bank(int bank){ g_slot2_bank = bank; }
+/* The bank slot 2 holds when a routine of slot 0 / 1 starts, for one that is reached through a table ([functions]
+ * inline_table / hl_table) after a bank was mapped: Ys' status line does `ld a,7 ; ld ($FFFF),a ; .. ; ld hl,$60D2 ;
+ * rst $08`, and two of the steps call bank 7. slot2 -1 = reached with several banks (or an unknown one): the usual one. */
+#define MAX_ENTRY_SLOT2 1024
+static struct { uint16_t addr; int bank, slot2; } g_eslot2[MAX_ENTRY_SLOT2];
+static int g_eslot2_n;
+static int entry_slot2_find(uint16_t addr, int bank){
+    for (int i=0;i<g_eslot2_n;i++) if (g_eslot2[i].addr==addr && g_eslot2[i].bank==bank) return i;
+    return -1;
+}
+static int entry_slot2(uint16_t addr, int bank){
+    int i = g_slot2_bank < 0 ? -1 : entry_slot2_find(addr, bank);
+    return i < 0 ? -1 : g_eslot2[i].slot2;
+}
+/* `table`: reached through a table (a first note is made); otherwise a plain call or jump, which only speaks against one */
+static bool entry_slot2_note(const BankState *bs, uint16_t addr, int bank, bool table){
+    int s2 = bs->known[2] ? bs->slot[2] : -1, i = entry_slot2_find(addr, bank);
+    if (g_slot2_bank < 0 || addr >= 0x8000) return false;
+    if (i < 0){
+        if (!table || g_eslot2_n >= MAX_ENTRY_SLOT2) return false;
+        g_eslot2[g_eslot2_n].addr = addr; g_eslot2[g_eslot2_n].bank = bank; g_eslot2[g_eslot2_n++].slot2 = s2;
+        return s2 >= 0;
+    }
+    if (g_eslot2[i].slot2 == s2 || g_eslot2[i].slot2 < 0) return false;
+    g_eslot2[i].slot2 = -1;
+    return true;
+}
 /* Pager registry: functions whose straight-line effect (entered with A=bank) is
  * one or more Sega mapper writes `ld ($FFFD/E/F),a`, mapping a value into a slot.
  * The bank-multiplexed dispatch idiom `ld a,bank ; call pager ; call $8xxx` sets
@@ -1764,12 +1794,12 @@ static int table_hl(const TraceResult *t, int k, uint16_t *hl){
     }
     return -1;
 }
-/* The code at `a` (read under `bank` for its slot): `ld (ix+d),l ; ld (ix+d+1),h` with a listed d, or a call of a routine
- * that takes the table in HL; TC_KINDS = neither. */
+/* The code at `a` (read under `bank` for its slot): `ld (ix+d),l ; ld (ix+d+1),h` with a listed d, or a call of (a jump
+ * to) a routine that takes the table in HL; TC_KINDS = neither. */
 static int table_use_at(const SmsRom *rom, uint16_t a, int bank){
     Z80Insn in, i2;
     if (!rom_insn(rom,a,bank,&in)) return TC_KINDS;
-    if (in.cf==Z80_CF_CALL && in.has_target && is_table_call(TC_HL,in.target)) return TC_HL;
+    if ((in.cf==Z80_CF_CALL || in.cf==Z80_CF_JUMP) && in.has_target && is_table_call(TC_HL,in.target)) return TC_HL;
     if (in.prefix==Z80_PFX_DD && in.opcode==0x75 && is_table_call(TC_IX,(uint8_t)in.disp) &&
         rom_insn(rom,(uint16_t)(a+in.length),bank,&i2) && i2.prefix==Z80_PFX_DD && i2.opcode==0x74 && (uint8_t)i2.disp==(uint8_t)(in.disp+1)) return TC_IX;
     return TC_KINDS;
@@ -1792,6 +1822,7 @@ static int seed_table_call(const SmsRom *rom, FuncList *fl, const TraceResult *t
     uint16_t at=t->insns[k].addr, base=(uint16_t)(at+t->insns[k].insn.length);
     int hl = kind==TC_INLINE ? 1 : table_hl(t,k,&base);
     if (hl<=0){
+        if (kind==TC_HL && is_table_call(TC_HL,t->start)) return 0;       /* a helper that uses another one: the table is its caller's */
         if (hl==0 || log) printf("[SmsRecomp] table at %04X: HL is %s\n", at, hl ? "set before a jump to it" : "no constant (list the table in [jump_tables])");
         return 0;
     }
@@ -1824,6 +1855,7 @@ static int seed_table_call(const SmsRom *rom, FuncList *fl, const TraceResult *t
         int b;
         if (in_blacklist(bl,bln,T[e]) || !bankstate_target(bs,T[e],&b)) continue;
         if (ff_ref(fl,T[e],b,FUNC_SRC_TABLE)) seeded++;
+        if (kind!=TC_IX && entry_slot2_note(bs,T[e],b,true)) seeded++;
     }
     mark_data(base, (uint16_t)(base+2*n), tbank);
     if (log || !end) printf("[SmsRecomp] table at %04X: %04X bank %d, %d entries, %s%s\n", at, base, tbank, n, end?"ends at ":"NO END FOUND", end?end:"");
@@ -2032,11 +2064,14 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                         ff_ref(fl,rc,rb,FUNC_SRC_JUMP))
                         changed=true;
                 }
-                /* an object's table of states is stored here, or a jump leads to that code / to a call with a table in HL */
+                /* an object's table of states is stored here, or a jump leads to that code / to a call with a table in HL
+                 * / to the routine that takes the table itself (`ld hl,TBL ; jp $0008`) */
                 if (g_tcall_n[TC_IX] || g_tcall_n[TC_HL]){
-                    bool jump = (in->cf==Z80_CF_JUMP || in->cf==Z80_CF_JUMP_COND) && in->has_target && in->target>>14==tr.insns[k].addr>>14;
+                    bool any = (in->cf==Z80_CF_JUMP || in->cf==Z80_CF_JUMP_COND) && in->has_target;
+                    bool jump = any && in->target>>14==tr.insns[k].addr>>14;
                     uint16_t a = jump ? in->target : tr.insns[k].addr; int own = a>>14==start>>14 && bank>=0 ? bank : a>>14;
-                    int kind = jump || in->cf==Z80_CF_NONE ? table_use_at(rom, a, own) : TC_KINDS;
+                    int kind = any && is_table_call(TC_HL,in->target) ? TC_HL :
+                               jump || in->cf==Z80_CF_NONE ? table_use_at(rom, a, own) : TC_KINDS;
                     int s = kind==TC_KINDS ? 0 : seed_table_call(rom, fl, &tr, k, &bs, kind, blacklist, blacklist_count);
                     if (s>0){ tc_seeded += s; changed=true; }
                 }
@@ -2062,6 +2097,7 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                 }
                 uint8_t src = is_call ? FUNC_SRC_CALL : FUNC_SRC_JUMP;
                 if (ff_ref(fl,T,tbank,src)) changed=true;
+                if (entry_slot2_note(&bs,T,tbank,false)) changed=true;
                 if (is_call) for (int kind=TC_INLINE; kind<=TC_HL; kind++) if (is_table_call(kind,T)){
                     int s = seed_table_call(rom, fl, &tr, k, &bs, kind, blacklist, blacklist_count);
                     if (s>0){ tc_seeded += s; changed=true; }

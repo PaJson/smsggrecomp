@@ -4,7 +4,8 @@
  *
  * The program logs letters: through the table behind `rst $20` (Wonder Boy III), through `ld hl,TBL ; rst $08` (Ys),
  * through an object's table of states stored at (ix+$26), also when HL is loaded before a jump to the storing code,
- * and through a table whose length only the config knows. */
+ * through a table whose length only the config knows, with `jp $0008` as a last step, through a routine that takes the
+ * table for $0008, and to a step that calls the bank its table's place has mapped. */
 #include <stdint.h>
 #include <string.h>
 static uint8_t rom_bytes[4*0x4000];
@@ -29,7 +30,9 @@ static void program(void){
     /* 011D: ld ix,$C040 ; call $0300 ; call $0340 ; call $0320 ; call $0340 ; call $0330 ; call $0340 */
     P(0x011d, 0xdd,0x21,0x40,0xc0, 0xcd,0x00,0x03, 0xcd,0x40,0x03, 0xcd,0x20,0x03, 0xcd,0x40,0x03, 0xcd,0x30,0x03, 0xcd,0x40,0x03);
     /* 0133: ld a,3 ; call MAP3 ; call $8000 ; call OLD ; call $8000 ; jp $01F0 */
-    P(0x0133, 0x3e,3, 0xcd,0x70,0x00, 0xcd,0x00,0x80, 0xcd,0x80,0x00, 0xcd,0x00,0x80, 0xc3,0xf0,0x01);
+    P(0x0133, 0x3e,3, 0xcd,0x70,0x00, 0xcd,0x00,0x80, 0xcd,0x80,0x00, 0xcd,0x00,0x80, 0xc3,0xe0,0x01);
+    /* 01E0: call $0390 ; call $03D0 ; call $0410 ; ld a,2 ; ld ($FFFF),a ; '!' */
+    P(0x01e0, 0xcd,0x90,0x03, 0xcd,0xd0,0x03, 0xcd,0x10,0x04, 0x3e,2, 0x32,0xff,0xff, 0x18,0x00);
     P(0x01f0, 0x3e,'!', 0xcd,0x60,0x00, 0xc9);
     /* 0200: and 3 ; rst $20 ; four entries ; then code nobody reaches but by a jump: $020A */
     P(0x0200, 0xe6,3, 0xe7, 0x20,0x02, 0x30,0x02, 0x40,0x02, 0x40,0x02, 0xc9);
@@ -44,6 +47,20 @@ static void program(void){
     /* 0340: the dispatcher: ld l,(ix+$26) ; ld h,(ix+$27) ; ld e,(hl) ; inc hl ; ld d,(hl) ; ex de,hl ; jp (hl) */
     P(0x0340, 0xdd,0x6e,0x26, 0xdd,0x66,0x27, 0x5e, 0x23, 0x56, 0xeb, 0xe9);
     letter(0x0360,'F'); letter(0x0370,'G'); letter(0x0380,'H');
+    /* 0390: ld a,1 ; ld hl,$03A0 ; jp $0008     the table $03A0 */
+    P(0x0390, 0x3e,1, 0x21,0xa0,0x03, 0xc3,0x08,0x00);
+    P(0x03a0, 0xb0,0x03, 0xc0,0x03);
+    letter(0x03b0,'I'); letter(0x03c0,'J');
+    /* 03D0: ld hl,$03E0 ; jp $0090     the table $03E0; $0090: push hl ; xor a ; pop hl ; jp $0008 */
+    P(0x03d0, 0x21,0xe0,0x03, 0xc3,0x90,0x00);
+    P(0x03e0, 0xf0,0x03, 0x00,0x04);
+    letter(0x03f0,'K'); letter(0x0400,'L');
+    P(0x0090, 0xe5, 0xaf, 0xe1, 0xc3,0x08,0x00);
+    /* 0410: ld a,3 ; ld ($FFFF),a ; ld a,1 ; ld hl,$0420 ; rst $08 ; ret     the table $0420; its second step: call $8010 ; ret */
+    P(0x0410, 0x3e,3, 0x32,0xff,0xff, 0x3e,1, 0x21,0x20,0x04, 0xcf, 0xc9);
+    P(0x0420, 0x30,0x04, 0x40,0x04);
+    letter(0x0430,'M'); P(0x0440, 0xcd,0x10,0x80, 0xc9);
+    P(3*0x4000+0x10, 0x3e,'N', 0xcd,0x60,0x00, 0xc9);                           /* $8010 is code in bank 3 only */
     P(2*0x4000, 0x3e,'2', 0xcd,0x60,0x00, 0xc9);                                /* $8000 in bank 2 and bank 3 */
     P(3*0x4000, 0x3e,'3', 0xcd,0x60,0x00, 0xc9);
 }
@@ -56,8 +73,8 @@ int main(int argc,char **argv){
     if(argc!=2)return 2;
     program();
     SmsRom rom={0};rom.data=rom_bytes;rom.size=sizeof rom_bytes;rom.num_banks=4;rom.mapper=SMS_MAPPER_SEGA;
-    const uint16_t in[]={0x0020},hl[]={0x0008},ix[]={0x26},ta[]={0x0310};const int tb[]={-1},tc[]={1};
-    ff_set_table_calls(TC_INLINE,in,1);ff_set_table_calls(TC_HL,hl,1);ff_set_table_calls(TC_IX,ix,1);ff_set_table_counts(ta,tb,tc,1);
+    const uint16_t in[]={0x0020},hl[]={0x0008,0x0090},ix[]={0x26},ta[]={0x0310};const int tb[]={-1},tc[]={1};
+    ff_set_table_calls(TC_INLINE,in,1);ff_set_table_calls(TC_HL,hl,2);ff_set_table_calls(TC_IX,ix,1);ff_set_table_counts(ta,tb,tc,1);
     ff_set_slot2_bank(2);
     FuncList fl;funclist_init(&fl);
     funclist_add(&fl,0x0000,-1,NULL,FUNC_SRC_VECTOR,true);
@@ -66,9 +83,12 @@ int main(int argc,char **argv){
     want(funclist_find(&fl,0x0290,-1)>=0 && funclist_find(&fl,0x02a0,-1)>=0,"the table in HL");
     want(funclist_find(&fl,0x0360,-1)>=0 && funclist_find(&fl,0x0370,-1)>=0 && funclist_find(&fl,0x0380,-1)>=0,"the tables at (ix+d)");
     want(funclist_find(&fl,0x0770,-1)<0,"the given length is kept");
+    want(funclist_find(&fl,0x03b0,-1)>=0 && funclist_find(&fl,0x03c0,-1)>=0,"the table before a jump to the helper");
+    want(funclist_find(&fl,0x03f0,-1)>=0 && funclist_find(&fl,0x0400,-1)>=0,"the table given to a routine that hands it on");
+    want(funclist_find(&fl,0x8010,3)>=0 && funclist_find(&fl,0x8010,-1)<0,"a step starts with the bank of its table's place");
     want(funclist_find(&fl,0x8000,3)>=0 && funclist_find(&fl,0x8000,-1)>=0,"both banks of $8000 (the helper keeps A on the stack; the old bank is back after $0080)");
     int tables=0; uint16_t lo,hi; int b; while(ff_data_range(tables,&lo,&hi,&b))tables++;
-    want(tables==5,"five tables are data");
+    want(tables==8,"eight tables are data");
     GameConfig cfg={0};strcpy(cfg.output_prefix,"tables");
     cg_emit(&rom,&fl,&cfg,argv[1]);funclist_free(&fl);
     if(fails)return 1;
@@ -95,7 +115,7 @@ void sms_sync(void){abort();}
 void sms_call_unbalanced(uint16_t at){fprintf(stderr,"call at 0x%04X returned unbalanced\n",at);exit(1);}
 void sms_sp_reset(uint16_t addr){(void)addr;}
 int main(void){
-    static const char expected[]="ACE.FGH32!";
+    static const char expected[]="ACE.FGH32JKN!";
     program();
     ram[0x1fff]=2;
     g_z80.sp=0xdff0;

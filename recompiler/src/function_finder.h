@@ -101,7 +101,8 @@ void ff_set_inline_text(const uint16_t *addrs, int count);
  *              address, puts the entry in its place and returns). The CALL is a jump: nothing runs behind the table, and
  *              the target's RET goes to the caller of the routine with the CALL.
  *   TC_HL      HL is the table: `ld hl,TBL ; rst $08` (Ys $0008 ... `ld h,(hl) ; ld l,a ; jp (hl)`). The target's RET
- *              comes back behind the CALL, as after every call.
+ *              comes back behind the CALL, as after every call. `ld hl,TBL ; jp $0008` is the same as a last step, and a
+ *              routine that takes the table for another one's use is listed, too (Ys' menus: `ld hl,TBL ; jp $44A3`).
  * and tables that are stored first:
  *   TC_IX      an object keeps the address of its table of states at (ix+d): `ld hl,TBL ; ld (ix+d),l ; ld (ix+d+1),h`,
  *              and one dispatcher for all objects jumps through it (Wonder Boy III: d = $26, dispatcher $6667). Listed
@@ -111,6 +112,8 @@ void ff_set_inline_text(const uint16_t *addrs, int count);
  * reported and belongs into [jump_tables]. A table listed there keeps the count given there (data right behind it can
  * look like more entries). Some tables are counted from 1 (Ys `ld hl,$01AA ; rst $08`, the table stands at $01AC): a first
  * entry that is no code address is left out, and a table listed from its entry 1 on is taken so.
+ * A target in slot 0 / 1 starts with the bank that was mapped in slot 2 at the jump, when that is known there (and
+ * [mapper] slot2_bank is set; not for TC_IX, whose jump comes later).
  * SMSREC_TABLE_LOG=1 lists all of them. */
 typedef enum { TC_INLINE = 0, TC_HL, TC_IX, TC_KINDS } TableCallKind;
 void ff_set_table_calls(TableCallKind kind, const uint16_t *addrs, int count);

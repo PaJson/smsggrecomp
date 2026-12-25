@@ -59,6 +59,12 @@ if $CC -I $R -DSMS_TEST_GENERATE tests/generator_bank_selftest.c $R/code_generat
     else echo "FAIL generator_split ($np part files, $want wanted; compare $OUT/split_bodies.txt with single_bodies.txt)"; fails=$((fails + 1)); fi
     t native_spans -- -DSMS_NATIVE_HOOKS $G tests/native_spans_selftest.c
 else echo "FAIL generate (fixture, see $OUT/generate.log)"; fails=$((fails + 1)); fi
+# The same way: a small task system with routines that move their caller's return address (Ultima IV's idioms).
+if $CC -I $R -DSMS_TEST_GENERATE tests/stack_effects_selftest.c $R/code_generator.c $R/function_finder.c \
+        $R/z80_decoder.c $R/rom_parser.c $R/game_config.c $R/toml.c -o "$OUT/generate_fx.exe" >"$OUT/generate_fx.build.log" 2>&1 &&
+   "$OUT/generate_fx.exe" "$OUT/gen" >"$OUT/generate_fx.log" 2>&1; then
+    t stack_effects -- $RUN -I "$OUT/gen" tests/stack_effects_selftest.c "$OUT/gen/stackfx_full.c" "$OUT/gen/stackfx_dispatch.c"
+else echo "FAIL stack_effects (generate, see $OUT/generate_fx.log)"; fails=$((fails + 1)); fi
 t native_hooks -- -DSMS_NATIVE_HOOKS $RUN tests/native_hooks_selftest.c
 
 # SMS_SELFTEST_SKIP_GPU=1: machines without a GPU (GitHub's Windows runners: with Microsoft's software

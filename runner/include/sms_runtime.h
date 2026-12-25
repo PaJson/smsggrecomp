@@ -57,4 +57,13 @@ static inline void sms_enter(uint16_t addr){
 #define SMS_PC_CONTROL(a) SMS_PC(a)
 #endif
 
+/* The last iteration of a repeating block op (LDIR ...): its cost only; the next instruction samples interrupts. */
+static inline void sms_tick_last(uint8_t n){ g_z80.cyc+=n;g_z80.ei_block=0; }
+
+/* A function whose code starts with `ld sp,nn` abandons the Z80 stack: a main loop other routines jump to from deep
+ * inside (Ultima IV `jp $0CD2` at every change of place). Its C callers never run again either, but they stay on the
+ * C stack; the generated code calls this at such a function's entry, and the runner unwinds them once they have
+ * piled up (runner/glue.c). */
+void sms_sp_reset(uint16_t addr);
+
 #endif

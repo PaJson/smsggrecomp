@@ -478,6 +478,15 @@ uint8_t sms_test_r(uint8_t real){
     return (uint8_t)((x >> 24) & 0x7F);
 }
 
+/* BIT n,(HL) copies two undocumented flag bits (F bits 3 and 5) from the CPU's hidden address latch (MEMPTR), which
+ * the recompiled code does not track: it uses H. No game reads them, but an interrupt right behind such a BIT
+ * pushes them, so a lockstep checkpoint could differ in one dead stack byte (Ultima IV's line-of-sight routine
+ * $1A17). With SMS_FIXED_R the reference takes H, too. */
+uint8_t sms_test_bit_hl(uint8_t memptr_hi, uint8_t h){
+    if (g_fixed_r < 0){ const char *e = getenv("SMS_FIXED_R"); g_fixed_r = (e && *e && *e != '0'); }
+    return g_fixed_r ? h : memptr_hi;
+}
+
 /* ---- function coverage (env SMS_COVERAGE=<file>) ----
  * Bitmap over (bank, addr) of every recompiled function entry executed; written at exit as
  * lines "BANK ADDR" (hex; bank -1 for RAM). Used to aim test scenarios at code never run. */
@@ -599,13 +608,42 @@ void sms_io_out(uint8_t p, uint8_t v){
             if (p & 1){ fprintf(vl," <"); for (int j=1;j<=6 && g_enter_pos>=(uint32_t)j;j++) fprintf(vl," %04X", g_enter_ring[(g_enter_pos-j)&(SMS_ENTER_RING_SIZE-1)]); }
             fprintf(vl,"\n");
         }
-        if (p & 1) vdp_control_write(v); else vdp_data_write(v); return; }
+        if (p & 1){
+            vdp_control_write(v);
+            /* A register write can raise /INT at once: the frame (reg 1) or line (reg 0) interrupt is enabled while
+             * its status flag is still set. The CPU samples it at the end of this very OUT, so the next instruction
+             * boundary must sync; before, it was noticed at the next scanline (up to 228 cycles late: Ultima IV's
+             * title, first interrupt). */
+            if (vdp_irq_asserted()) g_sync_deadline = g_z80.cyc;
+        } else vdp_data_write(v);
+        return; }
     (void)v;                                             /* $C0-$FF controllers: no output */
 }
 
 /* ====================== timing + interrupts ====================== */
+/* How deep the C call stack was at the frame boundaries (glue_run's own frame = 0). A game that throws its Z80 stack
+ * away (`ld sp,nn ; jp main loop` from deep inside) leaves its C callers behind; growth over a long run shows it. */
+static uintptr_t g_cstack_top, g_cstack_low;
+/* The function at `addr` is about to load SP: nothing returns into the C frames below glue_run any more. Beyond the
+ * limit (env SMS_CSTACK_LIMIT=<bytes>, 0 = always, for tests) go back to glue_run and enter it from there. An
+ * Ultima IV battle leaves ~400 bytes behind; without this a very long session ended in a stack overflow. */
+static jmp_buf  g_restart_env;
+static bool     g_restart_ok;
+static uint16_t g_restart_at;
+static unsigned long g_restarts;
+void sms_sp_reset(uint16_t addr){
+    static long limit = -1;
+    char here;
+    if (limit < 0){ const char *e = getenv("SMS_CSTACK_LIMIT"); limit = e ? strtol(e, NULL, 0) : 256L * 1024; }
+    if (!g_restart_ok || g_diff_freeze || g_cstack_top - (uintptr_t)&here < (uintptr_t)limit) return;
+    if (addr == g_restart_at && limit == 0){ g_restart_at = 0; return; }     /* this very entry came from glue_run */
+    g_restart_at = addr; g_restarts++;
+    longjmp(g_restart_env, 1);
+}
 static void frame_completed(void){
     g_frame++;
+    {   char here; uintptr_t a = (uintptr_t)&here;
+        if (g_cstack_top && (!g_cstack_low || a < g_cstack_low)) g_cstack_low = a; }
     { static int armed=-1; if(armed<0){armed=getenv("SMS_IC_TRACE")?1:0;}
       if(armed) fprintf(stderr,"IC %llu %llu\n",(unsigned long long)g_frame,(unsigned long long)g_frame_ic); g_frame_ic=0; }
     { /* diagnostic: SMS_SPRITE_SCAN=N prints frames where a scanline has >= N sprites (1 = more than 8) (end-of-frame SAT) */
@@ -914,6 +952,10 @@ static void advance_vdp(uint64_t cyc){
  * it is accepted (iff1) or the source is cleared (status read). This is the one
  * fix that unifies the interrupt-sampling contract across all three CPU modes;
  * the hot path stays a single compare while no IRQ is pending. */
+void glue_extra_cpu_time(uint32_t cyc){
+    g_next_line_cyc += cyc;
+    if (g_psg_cyc) g_psg_cyc += cyc;                 /* (0 = no sound yet) */
+}
 void sms_set_sync_deadline(void){
     g_sync_deadline = vdp_irq_asserted() ? g_z80.cyc + 1 : g_next_line_cyc;
 }
@@ -935,8 +977,13 @@ void sms_sync(void){
 #endif
     advance_vdp(g_z80.cyc);
     if (g_nmi_req && !g_diff_freeze) take_nmi();
-    if (vdp_irq_asserted() && g_z80.iff1 && !g_z80.ei_block)
+    /* Another interrupt can be waiting when the handler returns (`ei ; ret` with the next line interrupt already
+     * raised): the CPU accepts it right there, before the interrupted instruction runs. One `if` let that
+     * instruction in between (Golden Axe Warrior Plus' line interrupts came 4-13 cycles late each). */
+    while (vdp_irq_asserted() && g_z80.iff1 && !g_z80.ei_block && !g_diff_freeze){
         take_irq();
+        advance_vdp(g_z80.cyc);
+    }
     sms_set_sync_deadline();
     g_sync_depth--;
 }
@@ -1507,6 +1554,22 @@ void glue_init(bool is_gg, uint64_t frame_limit){
     vdp_enable_raster(g_frame_cb || g_dump_path);
 }
 
+/* Accept an interrupt between two instructions of the reference run, as the recompiled path does (sms_tick samples at
+ * the instruction boundary, take_irq / take_nmi run before the next instruction) and as the hardware does (/INT is
+ * sampled at the end of an instruction). z80_gen_int only marks it pending, and z80_step then ran one more
+ * instruction before the handler: the reference was one instruction late at every interrupt, so a game polling a
+ * RAM flag set by its VBlank handler (Ultima IV $0427, Golvellius) lost a frame against the recompiled build now
+ * and then, and all its frame counters stayed one apart from there on. */
+static void interp_accept(uint16_t vector, int cycles){
+    g_hz.iff1 = 0;
+    if (vector == 0x0038) g_hz.iff2 = 0;
+    g_hz.halted = 0;
+    g_hz.r = (uint8_t)((g_hz.r & 0x80) | ((g_hz.r + 1) & 0x7f));
+    g_hz.cyc += (unsigned)cycles;
+    g_hz.sp = (uint16_t)(g_hz.sp - 2);
+    sms_write16(g_hz.sp, g_hz.pc);
+    g_hz.pc = vector; g_hz.mem_ptr = vector;
+}
 void glue_run_interp(void){
     g_interpreter_only = true;
     g_running = true;
@@ -1518,10 +1581,14 @@ void glue_run_interp(void){
     g_hz.pc = 0x0000;            /* reset vector; the game sets SP/IM1 itself */
 
     if (setjmp(g_quit_env) == 0){
+        bool after_ei = false;                      /* EI: no interrupt before the instruction behind it */
         for (;;){
-            if (g_nmi_req){ g_nmi_req = false; z80_gen_nmi(&g_hz); }   /* Pause button */
-            else if (vdp_irq_asserted() && g_hz.iff1 && !g_hz.int_pending)
-                z80_gen_int(&g_hz, 0xFF);          /* IM1 vector 0x0038 */
+            if (g_nmi_req){ g_nmi_req = false; interp_accept(0x0066, 11); }   /* Pause button */
+            if (vdp_irq_asserted() && g_hz.iff1 && !after_ei) interp_accept(0x0038, 13);   /* IM1 */
+            after_ei = !g_hz.halted && sms_read8(g_hz.pc) == 0xFB;
+#ifdef SMS_CYC_WATCH
+            if (g_cyc_watch_on && g_hz.pc == g_cyc_watch_addr){ state_from_hz(); g_z80.cyc = g_hz.cyc; sms_cyc_watch_hit(); }
+#endif
             g_dbg_pc = g_hz.pc; z80_step(&g_hz); g_frame_ic++;
             advance_vdp(g_hz.cyc);                  /* frame dump/limit/cb here */
             g_sync_deadline = g_next_line_cyc;
@@ -1536,9 +1603,14 @@ void glue_run_interp(void){
    ([timing] / [exec] / [mmio]) are for tests; in a terminal they looked like error codes (user report) */
 bool g_quiet_exit;
 void glue_run(void){
+    char here; g_cstack_top = (uintptr_t)&here; g_cstack_low = 0;
     g_running = true;
     if (setjmp(g_quit_env) == 0){
-        call_by_address(0x0000);         /* reset entry; runs the game */
+        g_restart_at = 0x0000;           /* reset entry; runs the game */
+        if (setjmp(g_restart_env)) g_sync_depth = 0;    /* sms_sp_reset */
+        g_restart_ok = true;
+        call_by_address(g_restart_at);
+        g_restart_ok = false;
         /* If we get here the reset routine RETurned (unusual) - just stop. */
         fprintf(stderr, "[runner] WARNING: the reset routine returned (pc=%04X sp=%04X frame %llu): a RET unwound past the top "
                         "of the recompiled call stack (stack-imbalance / unhandled push-ret idiom)\n",
@@ -1554,11 +1626,11 @@ void glue_run(void){
     g_running = false;
     if (g_quiet_exit) return;
     fprintf(stderr, "[timing] frames=%llu irq_taken=%llu (reentrant=%llu) "
-            "irq/frame=%.2f sync_maxdepth=%d\n",
+            "irq/frame=%.2f sync_maxdepth=%d cstack_max=%lu restarts=%lu\n",
             (unsigned long long)g_frame, (unsigned long long)g_irq_taken,
             (unsigned long long)g_irq_reentrant,
             g_frame ? (double)g_irq_taken / (double)g_frame : 0.0,
-            g_sync_maxdepth);
+            g_sync_maxdepth, (unsigned long)(g_cstack_low ? g_cstack_top - g_cstack_low : 0), g_restarts);
     fprintf(stderr, "[exec] hybrid(interp): %llu calls, %llu of %llu Z80 cyc = "
             "%.3f%% interp / %.3f%% static\n",
             (unsigned long long)g_hybrid_calls,

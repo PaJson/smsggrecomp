@@ -80,7 +80,8 @@ static bool insns_have(TraceResult *t, uint16_t a){
 static void insns_add(TraceResult *t, uint16_t a, const Z80Insn *in){
     if (t->insn_count==t->insn_cap){ t->insn_cap=t->insn_cap?t->insn_cap*2:64;
         t->insns=(TracedInsn*)realloc(t->insns,(size_t)t->insn_cap*sizeof(TracedInsn)); }
-    t->insns[t->insn_count].addr=a; t->insns[t->insn_count].insn=*in; t->insn_count++;
+    t->insns[t->insn_count].addr=a; t->insns[t->insn_count].insn=*in;
+    t->insns[t->insn_count].skip=0; t->insns[t->insn_count].no_return=false; t->insn_count++;
 }
 static bool is_entry_addr(const uint16_t *entries,int n,uint16_t a){
     for (int i=0;i<n;i++) if (entries[i]==a) return true;
@@ -250,11 +251,16 @@ void bankstate_step(BankState *bs, const TracedInsn *cur, const TracedInsn *prev
         }
     }
 }
+static int g_slot2_bank = -1;                /* [mapper] slot2_bank: see function_finder.h */
+void ff_set_slot2_bank(int bank){ g_slot2_bank = bank; }
 bool bankstate_target(const BankState *bs, uint16_t T, int *out_bank){
     if (T >= 0xC000) return false;           /* RAM, not code */
     int slot = T >> 14;
-    if (!bs->known[slot]) return false;       /* bank runtime-determined: defer */
     int b = bs->slot[slot];
+    if (!bs->known[slot]){
+        if (slot != 2 || g_slot2_bank < 0) return false;       /* bank runtime-determined: defer */
+        b = g_slot2_bank;
+    }
     if (T < 0x0400) b = 0;                    /* fixed first 1 KB */
     *out_bank = (b == slot) ? -1 : b;         /* default mapping -> fixed (-1) */
     return true;
@@ -263,6 +269,243 @@ bool bankstate_target(const BankState *bs, uint16_t T, int *out_bank){
 static const Z80Insn *tr_insn_at(const TraceResult *t, uint16_t a){
     for (int i=0;i<t->insn_count;i++) if (t->insns[i].addr==a) return &t->insns[i].insn;
     return NULL;
+}
+
+/* ---- routines whose CALL is followed by a text ([functions] inline_text): see function_finder.h ---- */
+#define MAX_INLINE_TEXT 32
+static uint16_t g_itext[MAX_INLINE_TEXT];
+static int g_itext_n;
+void ff_set_inline_text(const uint16_t *addrs, int count){
+    g_itext_n = count < 0 ? 0 : count > MAX_INLINE_TEXT ? MAX_INLINE_TEXT : count;
+    for (int i=0;i<g_itext_n;i++) g_itext[i]=addrs[i];
+}
+/* The instruction at `a`, read under `bank` for its slot. */
+static bool rom_insn(const SmsRom *rom, uint16_t a, int bank, Z80Insn *in){
+    size_t off = rom_z80_to_offset(rom, a, bank);
+    if (off==SIZE_MAX || off>=rom->size) return false;
+    uint8_t buf[4]; for (int k=0;k<4;k++) buf[k]=rom_read_offset(rom, off+(size_t)k);
+    z80_decode(buf,4,a,in);
+    return !in->illegal;
+}
+static bool is_inline_text(const SmsRom *rom, uint16_t T){
+    for (int i=0;i<g_itext_n;i++) if (g_itext[i]==T) return true;
+    if (!g_itext_n || T>=0x8000) return false;
+    Z80Insn in;                                             /* a jump-vector stub: `jp PRINT` */
+    if (!rom_insn(rom, T, T>>14, &in) || in.prefix!=Z80_PFX_NONE || in.opcode!=0xC3) return false;
+    for (int i=0;i<g_itext_n;i++) if (g_itext[i]==in.target) return true;
+    return false;
+}
+/* Bytes from `a` up to and including the text's 0, or -1 (no end within the slot / 1 KB). */
+static int inline_text_len(const SmsRom *rom, uint16_t a, int bank){
+    for (int n=0; n<1024; n++){
+        uint16_t p=(uint16_t)(a+n);
+        if ((p>>14)!=(a>>14)) return -1;
+        size_t off = rom_z80_to_offset(rom, p, bank);
+        if (off==SIZE_MAX || off>=rom->size) return -1;
+        if (rom_read_offset(rom, off)==0) return n+1;
+    }
+    return -1;
+}
+
+/* ---- what a routine does to its caller's stack (StackFx: see function_finder.h) ----
+ * A symbolic walk over every path from the routine's entry: each word on the stack and in a register pair is
+ * "this routine's return address", "the word above it" (the caller's own return address, or an argument the
+ * caller pushed) or anything. What the walk cannot model (inc / dec / ld sp, a computed jump, slot-2 code of an
+ * unknown bank, too many instructions) ends that path as FXO_UNKNOWN. A routine FX_TAKES / FX_LEAVES only when
+ * every path does, else FX_NONE: the call returns normally, as before this analysis. */
+static bool insn_writes_rp(const Z80Insn *in, int preg);
+static bool insn_loads_mapper(const Z80Insn *in);
+enum { SY_ANY = 0, SY_RET, SY_ABOVE };
+enum { FXO_NORMAL = 1, FXO_KEEPS = 2, FXO_TAKES = 4, FXO_LEAVES = 8, FXO_UNKNOWN = 16 };   /* how a path ends */
+#define FX_MEMO 8192
+static struct { uint16_t addr; int16_t bank; bool busy, stored, returns; StackFx fx; } g_fx[FX_MEMO];
+static int g_fx_n;
+static const SmsRom *g_fx_rom;               /* the memo belongs to this ROM */
+typedef struct {
+    uint16_t a;
+    uint8_t  st[40]; int sp;                  /* the words on the stack, top last */
+    uint8_t  rg[6];                           /* bc de hl af ix iy */
+    uint8_t  half[3];                         /* per symbol: bit 0 / 1 = its low / high byte was stored */
+    bool     under;                           /* popped below SY_ABOVE */
+    bool     mapped;                          /* the routine mapped a bank itself: slot 2 is no longer the usual one */
+    bool     guess;                           /* a routine it called is only assumed to return normally */
+} FxState;
+static int fx_index(const SmsRom *rom, uint16_t F, int bank);
+StackFx ff_stack_fx(const SmsRom *rom, uint16_t F, int bank){
+    StackFx none = { FX_NONE, 0, false };
+    int i = fx_index(rom, F, bank);
+    return i < 0 || g_fx[i].busy ? none : g_fx[i].fx;
+}
+/* The bank of `slot` for code of a routine in slot `fslot` / `bank`, or -1 (slot 2 of an unknown bank). */
+static int fx_bank(int slot, int fslot, int bank, bool mapped){
+    return slot==fslot ? bank : slot==2 ? (mapped ? -1 : g_slot2_bank) : slot;
+}
+static uint32_t fx_hash(const FxState *s){
+    uint32_t h=2166136261u;
+#define FXH(v) (h=(h^(uint32_t)(v))*16777619u)
+    FXH(s->a); FXH(s->a>>8); FXH(s->sp); FXH(s->under); FXH(s->mapped); FXH(s->guess);
+    for (int k=0;k<s->sp;k++) FXH(s->st[k]);
+    for (int k=0;k<6;k++) FXH(s->rg[k]);
+    for (int k=1;k<3;k++) FXH(s->half[k]);
+#undef FXH
+    return h ? h : 1;
+}
+/* One instruction at s->a (`bank` = the bank of the routine's own slot `fslot`). Returns 0 and the next
+ * address(es) in s->a / *alt (0 = none), or how the path ends (FXO_*; *words / *stored for TAKES / LEAVES). */
+static int fx_step(const SmsRom *rom, FxState *s, int fslot, int bank, uint16_t *alt, int *words, bool *stored){
+    uint16_t a=s->a; int slot=a>>14;
+    *alt=0;
+    if (a>=0xC000 || fx_bank(slot,fslot,bank,s->mapped)<0) return FXO_UNKNOWN;
+    Z80Insn in;
+    if (!rom_insn(rom, a, fx_bank(slot,fslot,bank,s->mapped), &in) || in.is_halt) return FXO_UNKNOWN;
+    if (insn_loads_mapper(&in)) s->mapped=true;
+    uint16_t next=(uint16_t)(a+in.length);
+    uint8_t op=in.opcode;
+    bool idx=in.prefix==Z80_PFX_DD||in.prefix==Z80_PFX_FD, plain=in.prefix==Z80_PFX_NONE;
+    int ii=in.prefix==Z80_PFX_DD?4:5;
+    int push=-1, pop=-1, both=-1;
+    if (plain){
+        if (op==0xC5||op==0xD5||op==0xE5||op==0xF5) push=(op>>4)-0xC;
+        else if (op==0xC1||op==0xD1||op==0xE1||op==0xF1) pop=(op>>4)-0xC;
+        else if (op==0x33||op==0x3B||op==0x31||op==0xF9) return FXO_UNKNOWN;
+        else if (op==0x22 && in.imm>=0xC000) both=2;                           /* ld (nn),hl */
+    } else if (idx){
+        if (op==0xE5) push=ii; else if (op==0xE1) pop=ii;
+        else if (op==0xF9) return FXO_UNKNOWN;
+        else if (op==0x22 && in.imm>=0xC000) both=ii;                          /* ld (nn),ix/iy */
+    } else if (in.prefix==Z80_PFX_ED){
+        if (op==0x7B || in.cf==Z80_CF_RET) return FXO_UNKNOWN;                 /* ld sp,(nn) ; retn / reti */
+        if ((op==0x43||op==0x53||op==0x63) && in.imm>=0xC000) both=(op>>4)-4;  /* ld (nn),bc/de/hl */
+    }
+    if (push>=0){ if (s->sp>=(int)sizeof s->st) return FXO_UNKNOWN; s->st[s->sp++]=s->rg[push]; }
+    else if (pop>=0){ if (s->sp>0) s->rg[pop]=s->st[--s->sp]; else { s->rg[pop]=SY_ANY; s->under=true; } }
+    else if ((plain||idx) && op==0xE3){                                        /* ex (sp),hl/ix/iy */
+        int r=plain?2:ii; if (s->sp<1) return FXO_UNKNOWN;
+        uint8_t v=s->st[s->sp-1]; s->st[s->sp-1]=s->rg[r]; s->rg[r]=v;
+    }
+    else if (plain && op==0xEB){ uint8_t v=s->rg[1]; s->rg[1]=s->rg[2]; s->rg[2]=v; }   /* ex de,hl */
+    else if (plain && op==0xD9) s->rg[0]=s->rg[1]=s->rg[2]=SY_ANY;             /* exx */
+    else if (both>=0) s->half[s->rg[both]]=3;
+    else if ((plain||idx) && op>=0x70 && op<=0x75){                            /* ld (hl)/(ix+d),b..l */
+        int r=op-0x70; s->half[s->rg[r>>1]] |= (r&1)?1:2;
+    }
+    else if (in.cf==Z80_CF_NONE) for (int p=0;p<6;p++) if (insn_writes_rp(&in,p)) s->rg[p]=SY_ANY;
+
+    if (s->half[SY_RET]==3){                                                   /* stored, and off the stack */
+        bool on=false; for (int k=0;k<s->sp;k++) if (s->st[k]==SY_RET) on=true;
+        if (!on) return FXO_KEEPS;
+    }
+    if (in.cf==Z80_CF_RET || in.cf==Z80_CF_RET_COND){
+        if (in.cf==Z80_CF_RET_COND) *alt=next;
+        if (s->sp<1 || s->st[s->sp-1]!=SY_RET) return FXO_UNKNOWN;             /* dropped / a computed jump */
+        int left=s->sp-1;
+        if (left==1 && s->st[0]==SY_ABOVE) return FXO_NORMAL;
+        if (left==0 && !s->under){ *words=1; *stored=s->half[SY_ABOVE]==3; return FXO_TAKES; }
+        if (left>1 && s->st[0]==SY_ABOVE){ *words=left-1; return FXO_LEAVES; }
+        return FXO_UNKNOWN;
+    }
+    if (in.cf==Z80_CF_JUMP){ if (!in.has_target) return FXO_UNKNOWN; s->a=in.target; return 0; }
+    if (in.cf==Z80_CF_JUMP_COND){ if (!in.has_target) return FXO_UNKNOWN; *alt=in.target; }
+    if (in.cf==Z80_CF_CALL || in.cf==Z80_CF_CALL_COND){
+        for (int p=0;p<6;p++) s->rg[p]=SY_ANY;
+        if (!in.has_target) return FXO_UNKNOWN;
+        int ts=in.target>>14;
+        if (is_inline_text(rom, in.target)){
+            int len=inline_text_len(rom, next, fx_bank(slot,fslot,bank,s->mapped));
+            if (len<0) return FXO_UNKNOWN;
+            next=(uint16_t)(next+len);
+        } else if (ts>2 || fx_bank(ts,fslot,bank,s->mapped)<0) s->guess=true;
+        else {
+            int ci=fx_index(rom, in.target, fx_bank(ts,fslot,bank,s->mapped));
+            StackFx c={FX_NONE,0,false}; if (ci>=0 && !g_fx[ci].busy) c=g_fx[ci].fx;
+            if (ci<0 || g_fx[ci].busy || (c.kind==FX_NONE && !g_fx[ci].returns)) s->guess=true;
+            if (c.kind==FX_KEEPS){
+                /* it stores the address behind this CALL and its RET goes to the word on top: our own return
+                 * address = we return to our caller (the rest of this routine runs later, from the stored address) */
+                int e = s->sp==2 && s->st[1]==SY_RET && s->st[0]==SY_ABOVE ? FXO_NORMAL : FXO_UNKNOWN;
+                if (!(c.always && in.cf==Z80_CF_CALL)) *alt=next;              /* ... or it comes back */
+                return e;
+            }
+            if (c.kind==FX_TAKES && in.cf==Z80_CF_CALL){
+                if (s->sp<1) return FXO_UNKNOWN;
+                if (s->st[--s->sp]==SY_RET) return g_fx[ci].stored ? FXO_KEEPS : FXO_UNKNOWN;
+            }
+            if (c.kind==FX_LEAVES && in.cf==Z80_CF_CALL){
+                s->mapped=true;               /* the word it leaves is typically the old bank (Ultima IV $07CE) */
+                if (s->sp+c.words>(int)sizeof s->st) return FXO_UNKNOWN;
+                for (int k=0;k<c.words;k++) s->st[s->sp++]=SY_ANY;
+            }
+        }
+    }
+    s->a=next;
+    return 0;
+}
+static int fx_index(const SmsRom *rom, uint16_t F, int bank){
+    if (!rom || F >= 0xC000) return -1;
+    int fslot = F >> 14;
+    if (bank < 0) bank = fslot;
+    if (rom != g_fx_rom){ g_fx_rom = rom; g_fx_n = 0; }
+    for (int i=0;i<g_fx_n;i++) if (g_fx[i].addr==F && g_fx[i].bank==bank) return i;
+    if (g_fx_n >= FX_MEMO) return -1;
+    int me = g_fx_n++;
+    memset(&g_fx[me], 0, sizeof g_fx[me]);
+    g_fx[me].addr=F; g_fx[me].bank=(int16_t)bank; g_fx[me].busy=true;     /* busy = recursion: FX_NONE */
+
+    enum { MAXW = 256, SEEN = 4096 };
+    FxState *work=(FxState*)malloc(MAXW*sizeof *work); uint32_t *seen=(uint32_t*)calloc(SEEN,sizeof *seen);
+    if (!work || !seen){ fprintf(stderr,"[SmsRecomp] out of memory (stack effects)\n"); exit(1); }
+    int n=0, nseen=0, mask=0, lw=0; bool stored=true, guess=false;
+    memset(&work[0],0,sizeof work[0]);
+    work[0].a=F; work[0].st[0]=SY_ABOVE; work[0].st[1]=SY_RET; work[0].sp=2; n=1;
+    while (n>0){
+        FxState s=work[--n];
+        for (;;){
+            uint32_t h=fx_hash(&s), p=h&(SEEN-1); bool dup=false;
+            while (seen[p]){ if (seen[p]==h){ dup=true; break; } p=(p+1)&(SEEN-1); }
+            if (dup) break;
+            if (++nseen > SEEN*3/4){ mask|=FXO_UNKNOWN; n=0; break; }
+            seen[p]=h;
+            uint16_t alt; int words=0; bool st2=false;
+            int e=fx_step(rom, &s, fslot, bank, &alt, &words, &st2);
+            if (alt){                                                      /* the other way of a branch */
+                if (n<MAXW){ work[n]=s; work[n].a=alt; n++; } else mask|=FXO_UNKNOWN;
+            }
+            if (!e) continue;
+            if (e==FXO_LEAVES){ if (lw && lw!=words) mask|=FXO_UNKNOWN; lw=words; }
+            if (e==FXO_TAKES && !st2) stored=false;
+            if (s.guess) guess=true;
+            mask|=e;
+            break;
+        }
+    }
+    free(work); free(seen);
+    StackFx fx={FX_NONE,0,false};
+    if (mask & FXO_KEEPS){ fx.kind=FX_KEEPS; fx.always=mask==FXO_KEEPS; }
+    else if (mask==FXO_TAKES){ fx.kind=FX_TAKES; fx.words=1; fx.always=true; }
+    else if (mask==FXO_LEAVES){ fx.kind=FX_LEAVES; fx.words=lw; fx.always=true; }
+    g_fx[me].fx=fx; g_fx[me].stored=stored; g_fx[me].returns = mask==FXO_NORMAL && !guess; g_fx[me].busy=false;
+    return me;
+}
+bool ff_returns(const SmsRom *rom, uint16_t F, int bank){
+    int i=fx_index(rom, F, bank);
+    return i>=0 && !g_fx[i].busy && g_fx[i].returns;
+}
+/* The same for the CALL insns[i] of a trace (its target's bank as trace_function reads it). */
+static StackFx tr_call_fx(const TraceResult *t, const Z80Insn *in){
+    StackFx none={FX_NONE,0,false};
+    if (!t->rom || !in->has_target || !(in->cf==Z80_CF_CALL||in->cf==Z80_CF_CALL_COND)) return none;
+    int ss=t->start>>14, ts=in->target>>14;
+    if (ts>2 || (ts==2 && ss!=2)) return none;      /* slot 2 from outside: the trace does not know the bank */
+    return ff_stack_fx(t->rom, in->target, ts==ss && t->bank>=0 ? t->bank : ts);
+}
+/* ... for code that knows the slots' banks at this point (the discovery pass, the code generator). */
+StackFx ff_call_fx(const TraceResult *t, const BankState *bs, const Z80Insn *in){
+    int b;
+    if (t->rom && bs && in->has_target && bankstate_target(bs, in->target, &b)) return ff_stack_fx(t->rom, in->target, b);
+    return tr_call_fx(t, in);
+}
+static bool fx_moves_sp(const TraceResult *t, const Z80Insn *in){
+    StackFx f=tr_call_fx(t, in); return f.kind==FX_TAKES || f.kind==FX_LEAVES;
 }
 
 /* Classify `start` as a pager by symbolically executing its straight-line entry
@@ -395,6 +638,7 @@ bool trace_computed_call_push(const TraceResult *t, uint16_t jp_addr, uint16_t *
         if ((uint16_t)(cur->addr + cur->insn.length) != nxt->addr) break;  /* left the block */
         const Z80Insn *in=&cur->insn;
         if (in->cf==Z80_CF_RET || in->cf==Z80_CF_JUMP) break;  /* a prior block's terminator (incl. unconditional jp/jr/jp (hl)) */
+        if (fx_moves_sp(t, in)) return false;                  /* the callee takes / leaves words */
         int preg=-1, ispop=0;
         if (in->prefix==Z80_PFX_NONE){
             switch (in->opcode){
@@ -639,6 +883,7 @@ static bool ret_jump_scan(const TraceResult *t, uint16_t ret_addr, uint16_t *con
         if ((uint16_t)(cur->addr + cur->insn.length) != nxt->addr) break;
         const Z80Insn *in=&cur->insn;
         if (in->cf==Z80_CF_RET || in->cf==Z80_CF_JUMP) break;
+        if (fx_moves_sp(t, in)) return false;                  /* the callee takes / leaves words */
         int preg=-1, ispop=0;
         if (in->prefix==Z80_PFX_NONE){
             switch (in->opcode){
@@ -809,7 +1054,8 @@ static bool ret_dataflow(const TraceResult *t, int ri, int *site0, int *site1, b
                     /* `ld rr,cont ; push rr ; call F` is decided at run time by the codegen: F returned
                        normally (the word is still pushed: fall through) or F dropped its own return
                        and RET'd into cont (the word is consumed: go to cont) */
-                    ft=true;
+                    ft=!t->insns[i].no_return;
+                    if (fx_moves_sp(t, in)) s.depth=-1;
                     if (trace_push_call(t, a, &c) && s.depth>=1){
                         alt=s; alt.depth--; alt.hyp=1; aj=df_find(t, c);
                     }
@@ -835,7 +1081,7 @@ static bool ret_dataflow(const TraceResult *t, int ri, int *site0, int *site1, b
                 default: break;
                 }
                 if (ft){
-                    if (i+1<n && t->insns[i+1].addr==(uint16_t)(a+in->length)){ if (df_merge(&st[i+1], &s)) changed=true; }
+                    if (i+1<n && t->insns[i+1].addr==(uint16_t)(a+in->length+t->insns[i].skip)){ if (df_merge(&st[i+1], &s)) changed=true; }
                 }
                 if (tj>=0 && df_merge(&st[tj], &s)) changed=true;
                 if (aj>=0 && df_merge(&st[aj], &alt)) changed=true;
@@ -885,6 +1131,28 @@ bool trace_tail_jump_cont(const TraceResult *t, uint16_t jp_addr, uint16_t *cont
         if ((uint16_t)(t->insns[j].addr + ld->length) != t->insns[j+1].addr) return false;
     }
     return false;
+}
+
+bool trace_pushed_ret_jump(const TraceResult *t, uint16_t jp_addr){
+    int ri=df_find(t, jp_addr);
+    if (ri<0 || !t->rom) return false;
+    const Z80Insn *in=&t->insns[ri].insn;
+    if (in->cf!=Z80_CF_JUMP || !in->has_target || df_find(t, in->target)>=0) return false;
+    int s0, s1; bool hyp=false;
+    if (!ret_dataflow(t, ri, &s0, &s1, &hyp) || hyp) return false;
+    int preg=push_reg(&t->insns[s0].insn); bool own=false;      /* the word gets its value here, in the push's block */
+    for (int j=s0-1; j>=0 && !own; j--){                        /* (else it is the caller's: a trampoline, see ret_jump_scan) */
+        if ((uint16_t)(t->insns[j].addr + t->insns[j].insn.length) != t->insns[j+1].addr) break;
+        own = insn_writes_rp(&t->insns[j].insn, preg);
+    }
+    if (!own) return false;
+    int ss=t->start>>14, ts=in->target>>14;
+    if (ts>2 || (ts==2 && ss!=2)) return false;
+    bool ok = ff_returns(t->rom, in->target, ts==ss && t->bank>=0 ? t->bank : ts);
+    /* debug env SMSREC_PUSHJP_LOG=1: every such jump, whether taken as one or not */
+    if (getenv("SMSREC_PUSHJP_LOG")) fprintf(stderr, "[pushjp] func %04X bank %d: push %04X, jp %04X -> %04X: callee %s\n", t->start, t->bank,
+                                             t->insns[s0].addr, jp_addr, in->target, ok ? "returns normally" : "not proven to return");
+    return ok;
 }
 
 /* Does the code after T's `push rr` (at `a`, bank sb for slot-2 addresses) take that word off the stack
@@ -1056,6 +1324,15 @@ void trace_function(const SmsRom *rom, uint16_t start, int bank,
         /* `ld rr,cont ; push rr ; call F` (F drops its return address): follow cont */
         if ((in.cf==Z80_CF_CALL || in.cf==Z80_CF_CALL_COND) && in.has_target){
             uint16_t pc2;
+            TracedInsn *me=&out->insns[out->insn_count-1];
+            if (is_inline_text(rom, in.target)){              /* the text behind the CALL is no code */
+                int len=inline_text_len(rom, (uint16_t)(pc+in.length), slot_bank);
+                if (len<0){ out->truncated=true; trunc_log(start,bank,pc,"inline text without an end"); continue; }
+                me->skip=(uint16_t)len;
+            } else if (in.cf==Z80_CF_CALL){
+                StackFx fx=tr_call_fx(out, &in);
+                me->no_return = fx.kind==FX_KEEPS && fx.always;   /* the code behind it is an entry of its own */
+            }
             if (trace_push_call(out, pc, &pc2) && pc2 < 0xC000 && !is_entry_addr(entries,entry_count,pc2)){
                 labels_add(out,pc2);
                 if (sp<(int)(sizeof(stack)/sizeof(stack[0]))) stack[sp++]=pc2;
@@ -1080,7 +1357,9 @@ void trace_function(const SmsRom *rom, uint16_t start, int bank,
         }
         /* fall-through */
         if (z80_cf_falls_through(in.cf) && !in.is_halt){
-            uint16_t next=(uint16_t)(pc+in.length);
+            const TracedInsn *me=&out->insns[out->insn_count-1];
+            if (me->no_return) continue;
+            uint16_t next=(uint16_t)(pc+in.length+me->skip);
             /* Unrolled block-I/O runs (outi x128, entered at computed offsets) have every
              * instruction registered as an entry: stop at the next entry (codegen emits a tail
              * call) instead of inlining the whole remaining run into every entry (O(n^2) code). */
@@ -1303,6 +1582,13 @@ static void who_log(const FuncList *fl, uint16_t addr, int bank, uint8_t src){
     if (g_ref_src < 0) printf("[who] %04X bank %d registered before discovery (source %d)\n", addr, bank, src);
     else printf("[who] %04X bank %d registered (source %d) by %s at %04X, pass %d\n", addr, bank, src,
                 fl->items[g_ref_src].name, g_ref_at, g_ref_pass);
+}
+/* Debug env SMSREC_DEFER_LOG=1: every call / jump into a slot whose bank is not known here. The generated code
+   resolves it at run time (call_by_address), so its target must be an entry from elsewhere: another caller, or
+   [functions] banked. Each pass repeats its lines (sort -u). */
+static void defer_log(uint16_t start, int bank, uint16_t at, uint16_t T){
+    static int on = -1; if (on < 0){ const char *e = getenv("SMSREC_DEFER_LOG"); on = e && *e && *e != '0'; }
+    if (on && T < 0xC000) fprintf(stderr, "[defer] func %04X bank %d at %04X -> %04X (bank unknown)\n", start, bank, at, T);
 }
 static void ref_note(FuncList *fl, int to){
     if (g_ref_src < 0 || to < 0) return;
@@ -1610,9 +1896,18 @@ void ff_discover(const SmsRom *rom, FuncList *fl,
                 uint16_t T=in->target;
                 if (in_blacklist(blacklist,blacklist_count,T)) continue;
                 int tbank;
-                if (!bankstate_target(&bs, T, &tbank)) continue;  /* RAM / defer */
+                if (!bankstate_target(&bs, T, &tbank)){           /* RAM / defer */
+                    defer_log(start, bank, tr.insns[k].addr, T);
+                    continue;
+                }
                 uint8_t src = is_call ? FUNC_SRC_CALL : FUNC_SRC_JUMP;
                 if (ff_ref(fl,T,tbank,src)) changed=true;
+                /* the callee keeps its return address and jumps to it later: an entry of its own */
+                if (is_call && ff_stack_fx(rom, T, tbank).kind==FX_KEEPS){
+                    uint16_t ret=(uint16_t)(tr.insns[k].addr + in->length); int rb;
+                    if (ret < 0xC000 && !in_blacklist(blacklist,blacklist_count,ret) && bankstate_target(&bs, ret, &rb) &&
+                        ff_ref(fl,ret,rb,FUNC_SRC_JUMP)) changed=true;
+                }
             }
             trace_free(&tr);
         }

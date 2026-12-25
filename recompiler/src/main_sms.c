@@ -188,6 +188,8 @@ int main(int argc, char **argv){
         manifest_seed(&rom, &fl, mpath);
     }
 
+    ff_set_inline_text(cfg.inline_text, cfg.inline_text_count);
+    ff_set_slot2_bank(cfg.slot2_bank);
     ff_discover(&rom, &fl, cfg.blacklist, cfg.blacklist_count);
 
     printf("[SmsRecomp] discovered %d function entries\n", fl.count);

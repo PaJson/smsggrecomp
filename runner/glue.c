@@ -464,11 +464,9 @@ int sms_slot_bank(uint16_t addr){
 }
 
 /* ---- LD A,R value (test hook) ----
- * Identity by default. With env SMS_FIXED_R=1 (lockstep tests only), LD A,R returns a value that
- * depends only on how many times LD A,R has executed: R itself counts every instruction incl. busy-
- * wait loops, so it differs between the recompiled build (interrupts at sync points) and the cycle-
- * exact interpreter, and games that mix R into their RNG (Phantasy Star UpdateRNGSeed) would diverge
- * for a reason that is not a recompiler bug. */
+ * Identity by default, and exact: the recompiled code counts R like the console (since 2026-12-26; the lockstep tests
+ * run with it, SMS_FIXED_R=0). With env SMS_FIXED_R=1 LD A,R returns a value that depends only on how many times LD A,R
+ * has executed: for comparing builds of which one counts R or cycles differently (an older exe, a changed ROM). */
 static int g_fixed_r = -1;
 static uint32_t g_fixed_r_n;
 uint8_t sms_test_r(uint8_t real){
@@ -481,10 +479,10 @@ uint8_t sms_test_r(uint8_t real){
 /* BIT n,(HL) copies two undocumented flag bits (F bits 3 and 5) from the CPU's hidden address latch (MEMPTR), which
  * the recompiled code does not track: it uses H. No game reads them, but an interrupt right behind such a BIT
  * pushes them, so a lockstep checkpoint could differ in one dead stack byte (Ultima IV's line-of-sight routine
- * $1A17). With SMS_FIXED_R the reference takes H, too. */
+ * $1A17). With SMS_FIXED_R set (0 or 1: a lockstep test) the reference takes H, too. */
 uint8_t sms_test_bit_hl(uint8_t memptr_hi, uint8_t h){
-    if (g_fixed_r < 0){ const char *e = getenv("SMS_FIXED_R"); g_fixed_r = (e && *e && *e != '0'); }
-    return g_fixed_r ? h : memptr_hi;
+    static int test = -1; if (test < 0) test = getenv("SMS_FIXED_R") != NULL;
+    return test ? h : memptr_hi;
 }
 
 /* ---- function coverage (env SMS_COVERAGE=<file>) ----
@@ -883,7 +881,10 @@ static void frame_completed(void){
         longjmp(g_quit_env, 1);
 }
 
+/* After the handler the program is back at the instruction that was interrupted: g_dbg_pc says so again (the handler's code
+ * left the address of its RET there). A second interrupt that waits by then, or comes inside a block copy, is pushed with it. */
 static void take_irq(void){
+    const uint16_t pc = g_dbg_pc;
 #ifdef SMS_TRACE_PC
     g_dbg_irq_from = g_dbg_pc;
 #endif
@@ -917,15 +918,18 @@ static void take_irq(void){
             fprintf(stderr,"[irq] f=%llu from=%04X src=%s iff1_after=%d sp:%04X->%04X line=%d\n",
                 (unsigned long long)g_frame, from, fi?"VBL":(li?"LINE":"?"),
                 g_z80.iff1, sp0, g_z80.sp, g_vdp.line);
+            g_dbg_pc = pc;
             return;
         }
     }
     call_by_address(0x0038);             /* IM1 vector; RET unwinds back here */
+    g_dbg_pc = pc;
 }
 
 /* SMS Pause button = NMI: IFF1 copied to IFF2 and cleared, PC pushed, vector $0066; the
  * handler's RETN restores IFF1 from IFF2 and returns here (same C-stack contract as take_irq). */
 static void take_nmi(void){
+    const uint16_t pc = g_dbg_pc;
     g_nmi_req = false;
     g_z80.cyc += 11;                     /* NMI acceptance (superzazu: 11 T-states) */
     g_z80.iff2 = g_z80.iff1; g_z80.iff1 = false;
@@ -934,6 +938,7 @@ static void take_nmi(void){
     g_z80.sp = (uint16_t)(g_z80.sp - 2);
     sms_write16(g_z80.sp, g_dbg_pc);
     call_by_address(0x0066);
+    g_dbg_pc = pc;
 }
 
 /* Advance the VDP up to absolute cycle `cyc`, stepping scanlines and firing
@@ -989,7 +994,7 @@ void sms_sync(void){
     }
 #endif
     advance_vdp(g_z80.cyc);
-    if (g_nmi_req && !g_diff_freeze) take_nmi();
+    if (g_nmi_req && !g_diff_freeze){ take_nmi(); advance_vdp(g_z80.cyc); }
     /* Another interrupt can be waiting when the handler returns (`ei ; ret` with the next line interrupt already
      * raised): the CPU accepts it right there, before the interrupted instruction runs. One `if` let that
      * instruction in between (Golden Axe Warrior Plus' line interrupts came 4-13 cycles late each). */
@@ -1001,12 +1006,16 @@ void sms_sync(void){
     g_sync_depth--;
 }
 
+/* HALT: the CPU runs NOPs (4 cycles, R + 1 each) until an interrupt comes, which returns to the instruction behind the HALT. */
 void sms_halt(void){
     g_z80.halted = true;
+    g_dbg_pc = (uint16_t)(g_dbg_pc + 1);
     long guard = 0;
     while (g_z80.halted){
-        g_z80.cyc = (g_sync_deadline > g_z80.cyc) ? g_sync_deadline
-                                                  : g_z80.cyc + SMS_CYC_PER_LINE;
+        uint64_t to = g_sync_deadline > g_z80.cyc ? g_sync_deadline : g_z80.cyc + SMS_CYC_PER_LINE;
+        uint64_t nops = (to - g_z80.cyc + 3) / 4;
+        g_z80.cyc += 4 * nops;
+        g_z80.r = (uint8_t)((g_z80.r & 0x80) | ((g_z80.r + nops) & 0x7f));
         sms_sync();                      /* may take_irq -> clears halted */
         if (++guard > 4 * SMS_LINES_PER_FRAME * 1000){  /* ~1000 frames: bail */
             g_z80.halted = false;

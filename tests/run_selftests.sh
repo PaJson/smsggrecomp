@@ -39,6 +39,7 @@ if $CC -I runner/audio $RUN -DPSG_BUILD_REFERENCE -c tests/psg_block_selftest.c 
 else echo "FAIL psg_block (reference build)"; fails=$((fails + 1)); fi
 t vdp_jobs -- $RUN -I runner/video tests/vdp_jobs_selftest.c runner/video/sms_vdp.c
 t bus bus_rom.bin -- $RUN -DSMS_PSG_REFERENCE tests/bus_selftest.c $RUNNER -lgdiplus -lole32
+t irq irq_rom.bin -- $RUN tests/irq_selftest.c $RUNNER -lgdiplus -lole32
 
 # Two stages: the recompiler emits a synthetic bank fixture, then the generated C is run.
 if $CC -I $R -DSMS_TEST_GENERATE tests/generator_bank_selftest.c $R/code_generator.c $R/function_finder.c \
@@ -71,6 +72,13 @@ if $CC -I $R -DSMS_TEST_GENERATE tests/table_calls_selftest.c $R/code_generator.
    "$OUT/generate_tb.exe" "$OUT/gen" >"$OUT/generate_tb.log" 2>&1; then
     t table_calls -- $RUN -I "$OUT/gen" tests/table_calls_selftest.c "$OUT/gen/tables_full.c" "$OUT/gen/tables_dispatch.c"
 else echo "FAIL table_calls (generate, see $OUT/generate_tb.log)"; fails=$((fails + 1)); fi
+# ... and every instruction that does not jump, against the reference interpreter.
+if $CC -I $R -DSMS_TEST_GENERATE tests/opcode_diff_selftest.c $R/code_generator.c $R/function_finder.c \
+        $R/z80_decoder.c $R/rom_parser.c $R/game_config.c $R/toml.c -o "$OUT/generate_op.exe" >"$OUT/generate_op.build.log" 2>&1 &&
+   "$OUT/generate_op.exe" "$OUT/gen" >"$OUT/generate_op.log" 2>&1; then
+    t opcode_diff -- $RUN -I "$OUT/gen" tests/opcode_diff_selftest.c "$OUT/gen/opcodes_full.c" "$OUT/gen/opcodes_dispatch.c" \
+        runner/external/superzazu/z80.c
+else echo "FAIL opcode_diff (generate, see $OUT/generate_op.log)"; fails=$((fails + 1)); fi
 t native_hooks -- -DSMS_NATIVE_HOOKS $RUN tests/native_hooks_selftest.c
 
 # SMS_SELFTEST_SKIP_GPU=1: machines without a GPU (GitHub's Windows runners: with Microsoft's software

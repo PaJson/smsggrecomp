@@ -569,6 +569,8 @@ static void in_r_c(z80* const z, uint8_t* r) {
   z->zf = *r == 0;
   z->sf = *r >> 7;
   z->pf = parity(*r);
+  z->xf = GET_BIT(3, *r); /* smsggrecomp: bits 3 and 5 follow the value */
+  z->yf = GET_BIT(5, *r);
   z->nf = 0;
   z->hf = 0;
 }
@@ -1557,6 +1559,8 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     z->a = z->i;
     z->sf = z->a >> 7;
     z->zf = z->a == 0;
+    z->xf = GET_BIT(3, z->a); /* smsggrecomp: bits 3 and 5 follow A, as on the console */
+    z->yf = GET_BIT(5, z->a);
     z->hf = 0;
     z->nf = 0;
     z->pf = z->iff2;
@@ -1566,6 +1570,8 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     z->a = sms_test_r(z->r); /* smsggrecomp: test hook (SMS_FIXED_R), identity by default */
     z->sf = z->a >> 7;
     z->zf = z->a == 0;
+    z->xf = GET_BIT(3, z->a); /* smsggrecomp: as above */
+    z->yf = GET_BIT(5, z->a);
     z->hf = 0;
     z->nf = 0;
     z->pf = z->iff2;
@@ -1684,6 +1690,7 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
     outd(z);
     if (z->b > 0) {
       z->pc -= 2;
+      z->cyc += 5; /* smsggrecomp: 21 cycles a round, as OTIR */
     }
   } break; // otdr
 
@@ -1755,7 +1762,9 @@ void exec_opcode_ed(z80* const z, uint8_t opcode) {
   case 0x7C: z->a = subb(z, 0, z->a, 0); break; // neg
 
   case 0x46:
-  case 0x66: z->interrupt_mode = 0; break; // im 0
+  case 0x4E: /* smsggrecomp: 4E, 6E too (undocumented) */
+  case 0x66:
+  case 0x6E: z->interrupt_mode = 0; break; // im 0
   case 0x56:
   case 0x76: z->interrupt_mode = 1; break; // im 1
   case 0x5E:

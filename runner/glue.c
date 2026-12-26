@@ -1006,21 +1006,21 @@ void sms_sync(void){
     g_sync_depth--;
 }
 
-/* HALT: the CPU runs NOPs (4 cycles, R + 1 each) until an interrupt comes, which returns to the instruction behind the HALT. */
+/* HALT: the CPU runs NOPs (4 cycles, R + 1 each) until an interrupt comes, which returns to the instruction behind the HALT.
+ * One that is waiting already (`ei ; halt`) is taken at once (Sonic 2 waited a picture line too long). */
 void sms_halt(void){
     g_z80.halted = true;
     g_dbg_pc = (uint16_t)(g_dbg_pc + 1);
-    long guard = 0;
-    while (g_z80.halted){
-        uint64_t to = g_sync_deadline > g_z80.cyc ? g_sync_deadline : g_z80.cyc + SMS_CYC_PER_LINE;
-        uint64_t nops = (to - g_z80.cyc + 3) / 4;
-        g_z80.cyc += 4 * nops;
-        g_z80.r = (uint8_t)((g_z80.r & 0x80) | ((g_z80.r + nops) & 0x7f));
+    for (long guard = 0; ; guard++){
         sms_sync();                      /* may take_irq -> clears halted */
-        if (++guard > 4 * SMS_LINES_PER_FRAME * 1000){  /* ~1000 frames: bail */
+        if (!g_z80.halted) break;
+        if (guard > 4 * SMS_LINES_PER_FRAME * 1000){  /* ~1000 frames: bail */
             g_z80.halted = false;
             break;
         }
+        uint64_t nops = (g_next_line_cyc - g_z80.cyc + 3) / 4;                        /* nothing can happen before the next line */
+        g_z80.cyc += 4 * nops;
+        g_z80.r = (uint8_t)((g_z80.r & 0x80) | ((g_z80.r + nops) & 0x7f));
     }
 }
 
@@ -1110,6 +1110,23 @@ static int hyb_cf_class(uint16_t pc){
     return 0;
 }
 
+/* Accept an interrupt between two interpreted instructions (reference run, fallback for code not recompiled), as the recompiled path does (sms_tick samples at
+ * the instruction boundary, take_irq / take_nmi run before the next instruction) and as the hardware does (/INT is
+ * sampled at the end of an instruction). z80_gen_int only marks it pending, and z80_step then ran one more
+ * instruction before the handler: the reference was one instruction late at every interrupt, so a game polling a
+ * RAM flag set by its VBlank handler (Ultima IV $0427, Golvellius) lost a frame against the recompiled build now
+ * and then, and all its frame counters stayed one apart from there on. */
+static void interp_accept(uint16_t vector, int cycles){
+    g_hz.iff1 = 0;
+    if (vector == 0x0038) g_hz.iff2 = 0;
+    g_hz.halted = 0;
+    g_hz.r = (uint8_t)((g_hz.r & 0x80) | ((g_hz.r + 1) & 0x7f));
+    g_hz.cyc += (unsigned)cycles;
+    g_hz.sp = (uint16_t)(g_hz.sp - 2);
+    sms_write16(g_hz.sp, g_hz.pc);
+    g_hz.pc = vector; g_hz.mem_ptr = vector;
+}
+
 static void hybrid_interpret(uint16_t addr){
     if (!g_hz_init){
         z80_init(&g_hz);
@@ -1152,19 +1169,21 @@ static void hybrid_interpret(uint16_t addr){
      * there is the normal return; a RET below every open frame is a push-continuation return. */
     enum { HYB_FRAMES = 256 };
     uint16_t frame_at[HYB_FRAMES];
-    int depth = 0;
+    int depth = 0; bool after_ei = false;
+    if (!g_diff_freeze) advance_vdp(base);           /* one that came during the native CALL or JP that led here */
     for (;;){
-        bool took_int = false;
-        if (!g_diff_freeze && g_nmi_req){            /* Pause button: NMI, accepted by the next step */
-            g_nmi_req = false; z80_gen_nmi(&g_hz); took_int = true;
-        } else
-        if (!g_diff_freeze && vdp_irq_asserted() && g_hz.iff1 && !g_hz.int_pending){
-            z80_gen_int(&g_hz, 0xFF);    /* IM1: vector 0x0038 (data ignored) */
-            took_int = true;             /* the next step accepts it, pushing a return */
-        }
-        int cls = took_int ? 0 : hyb_cf_class(g_hz.pc);
-        uint16_t sp0 = g_hz.sp;
+        /* an interrupt comes before this instruction and opens a frame, like a CALL (EI: not before the one behind it) */
+        int vector = g_diff_freeze ? 0 : g_nmi_req ? 0x0066 : vdp_irq_asserted() && g_hz.iff1 && !after_ei ? 0x0038 : 0;
         uint64_t before = g_hz.cyc;
+        if (vector){
+            if (vector == 0x0066) g_nmi_req = false;
+            interp_accept((uint16_t)vector, vector == 0x0066 ? 11 : 13);
+            if (depth < HYB_FRAMES) frame_at[depth] = g_hz.sp;
+            depth++;
+        }
+        after_ei = !g_hz.halted && sms_read8(g_hz.pc) == 0xFB;
+        int cls = hyb_cf_class(g_hz.pc);
+        uint16_t sp0 = g_hz.sp;
         z80_step(&g_hz); g_frame_ic++;
         /* Account before advance_vdp: its frame limit can unwind this call. */
         g_hybrid_cyc += g_hz.cyc - before;
@@ -1172,7 +1191,7 @@ static void hybrid_interpret(uint16_t addr){
         advance_vdp(base + g_hz.cyc);
         g_sync_deadline = g_next_line_cyc;
         int dsp = (int16_t)(g_hz.sp - sp0);
-        if ((took_int || cls > 0) && dsp == -2){          /* interrupt / taken CALL/RST pushed PC */
+        if (cls > 0 && dsp == -2){                        /* taken CALL/RST pushed PC */
             if (depth < HYB_FRAMES) frame_at[depth] = g_hz.sp;
             depth++;
         }
@@ -1190,11 +1209,8 @@ static void hybrid_interpret(uint16_t addr){
     }
     state_from_hz();
     g_z80.cyc = base + g_hz.cyc;         /* reapply rebased absolute time */
-    /* If the routine left an IRQ asserted (e.g. VBlank latched while iff1 was
-     * clear), deadline at the next instruction so native accepts it the instant
-     * it becomes eligible â€” not many instructions later at the next line. This
-     * is the hybrid->native handoff half of the interrupt-sampling fix. */
-    sms_set_sync_deadline();
+    /* An interrupt that came with the routine's last instruction is taken before the next native one: its tick syncs at once. */
+    g_sync_deadline = vdp_irq_asserted() ? g_z80.cyc : g_next_line_cyc;
 }
 
 /* ============ differential function harness (invariant, timing-free) ============ *
@@ -1577,22 +1593,6 @@ void glue_init(bool is_gg, uint64_t frame_limit){
     vdp_enable_raster(g_frame_cb || g_dump_path);
 }
 
-/* Accept an interrupt between two instructions of the reference run, as the recompiled path does (sms_tick samples at
- * the instruction boundary, take_irq / take_nmi run before the next instruction) and as the hardware does (/INT is
- * sampled at the end of an instruction). z80_gen_int only marks it pending, and z80_step then ran one more
- * instruction before the handler: the reference was one instruction late at every interrupt, so a game polling a
- * RAM flag set by its VBlank handler (Ultima IV $0427, Golvellius) lost a frame against the recompiled build now
- * and then, and all its frame counters stayed one apart from there on. */
-static void interp_accept(uint16_t vector, int cycles){
-    g_hz.iff1 = 0;
-    if (vector == 0x0038) g_hz.iff2 = 0;
-    g_hz.halted = 0;
-    g_hz.r = (uint8_t)((g_hz.r & 0x80) | ((g_hz.r + 1) & 0x7f));
-    g_hz.cyc += (unsigned)cycles;
-    g_hz.sp = (uint16_t)(g_hz.sp - 2);
-    sms_write16(g_hz.sp, g_hz.pc);
-    g_hz.pc = vector; g_hz.mem_ptr = vector;
-}
 void glue_run_interp(void){
     g_interpreter_only = true;
     g_running = true;

@@ -43,5 +43,11 @@ int main(int argc,char **argv){
         if(!check("halt",1,0x38,0x1235))return 1;
         if(waited%4||waited>SMS_CYC_PER_LINE+3||g_z80.r!=(0x80|((5+waited/4+1)&0x7f))){fprintf(stderr,"halt: %d cycles, R %02X\n",(int)waited,g_z80.r);return 1;}
     }
+    (void)sms_io_in(0xbf);g_z80.iff1=g_z80.iff2=false;g_z80.cyc+=SMS_CYC_PER_LINE;sms_sync();      /* one waits already: DI ... EI ; HALT */
+    nseen=0;slow=0;g_dbg_pc=0x1234;g_z80.r=0x05;g_z80.iff1=g_z80.iff2=true;
+    {   const uint64_t from=g_z80.cyc;sms_halt();
+        if(!check("ei halt",1,0x38,0x1235))return 1;
+        if(g_z80.cyc!=from+13+40||g_z80.r!=0x06){fprintf(stderr,"ei halt: %d cycles, R %02X\n",(int)(g_z80.cyc-from),g_z80.r);return 1;}
+    }
     remove(argv[1]);puts("the interrupted address is pushed for one interrupt, several in a row, after Pause and out of a HALT");return 0;
 }

@@ -589,6 +589,9 @@ static void emit_block_body(FILE *o, uint8_t op, const char *ind){
         fprintf(o,"%s  s->f = (uint8_t)(z80_szxy(s->b) | (v & 0x80 ? Z80_FLAG_N:0) | (k > 0xFF ? (Z80_FLAG_H|Z80_FLAG_C):0) | (z80_parity8((uint8_t)((k & 7) ^ s->b)) ? Z80_FLAG_P:0)); }\n", ind);
     }
 }
+static bool repeats(const Z80Insn *in){                          /* LDIR, CPIR, INIR, OTIR, LDDR, CPDR, INDR, OTDR */
+    return in->prefix==Z80_PFX_ED && (in->opcode&0xF4)==0xB0;
+}
 static void emit_block(FILE *o, uint8_t op){
     int grp = op & 3; bool rep = (op & 0x10) != 0;
     if (!rep){ emit_block_body(o, op, "        "); return; }
@@ -605,7 +608,7 @@ static void emit_block(FILE *o, uint8_t op){
      * an interrupt due there comes before the first iteration, not after it (it showed as one byte of a
      * copy too many at a frame boundary, Ultima IV / Phantasy Star lockstep). */
     fprintf(o,"        sms_tick(0);\n");
-    fprintf(o,"        do {\n");
+    fprintf(o,"        do {\n            s->r = (uint8_t)((s->r & 0x80) | ((s->r + 2) & 0x7f));\n");
     emit_block_body(o, op, "            ");
     /* post-body tick: this iteration's effect already ran (see sms_tick_post). After the last one the next
      * instruction samples the interrupt, with its own address as the interrupted PC. */
@@ -1085,13 +1088,15 @@ static void emit_function(FILE *o, const SmsRom *rom, const FuncEntry *fe,
         bool observed=in->cf!=Z80_CF_NONE || in->is_halt || in->opcode==0xdb || in->opcode==0xd3 ||
             (in->prefix==Z80_PFX_ED && (((in->opcode&0xc7)==0x40) || ((in->opcode&0xc7)==0x41) || ((in->opcode&0xe4)==0xa0)));
         fprintf(o,"    %s(0x%04X);\n",observed?"SMS_PC_CONTROL":"SMS_PC", a);
-        /* R (memory-refresh) auto-increment: +1 per M1 opcode fetch; a prefix
-         * byte (CB/ED/DD/FD, incl. DDCB/FDCB) adds one more M1. Matches superzazu
-         * inc_r. R only affects LD A,R reads (used by some games for PRNG). */
-        fprintf(o,"    s->r = (uint8_t)((s->r & 0x80) | ((s->r + %d) & 0x7f));\n",
-                in->prefix == Z80_PFX_NONE ? 1 : 2);
         int base=cyc_base(in);
         if (base>0) fprintf(o,"    sms_tick(%d);\n", base);
+        /* R (memory-refresh) auto-increment: +1 per M1 opcode fetch; a prefix
+         * byte (CB/ED/DD/FD, incl. DDCB/FDCB) adds one more M1. Matches superzazu
+         * inc_r. Games read it as a random number (LD A,R), also in their interrupt handlers: it counts after
+         * the tick, where an interrupt comes before this instruction is fetched. A repeating block operation is
+         * fetched again for every round (emit_block). */
+        if (!repeats(in)) fprintf(o,"    s->r = (uint8_t)((s->r & 0x80) | ((s->r + %d) & 0x7f));\n",
+                in->prefix == Z80_PFX_NONE ? 1 : 2);
         if (in->cf==Z80_CF_NONE){
             fprintf(o,"    {\n");
             emit_op(o,in);

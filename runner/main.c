@@ -60,10 +60,11 @@ static int benchmark_frame(const uint32_t *fb, int w, int h){
  * (title animations, blinking "PRESS START"); blank = under 5 % lit pixels or fewer than 4 colours
  * (fades, black gaps, SEGA logo on black is short anyway). From the winning stretch the frame with
  * the most pixels outside its main background colour is kept (blinking text / a logo that appears
- * late are visible; "most lit pixels" failed on Sonic Chaos' light background). Checked on all 24
- * builds of the project (Phantasy Star incl. 7 translations, Golvellius, Miracle Warriors, Sonic 1 /
- * 2 / Chaos): their titles appear between frames 100 and 1500 and win against intros and attract
- * demos. --title-frame F takes exactly frame F instead (per-game override).
+ * late are visible; "most lit pixels" failed on Sonic Chaos' light background); of frames with the
+ * same number of them the brightest one: a title fading in has all its pixels before it has its
+ * colours. Checked on all 33 builds of the project: their titles appear between frames 100 and 1500
+ * and win against intros and attract demos (Golden Axe Warrior's comes after its story, frame 6200:
+ * by hand). --title-frame F takes exactly frame F instead (per-game override).
  * Writes the visible area (SMS 256x192, GG 160x144); exit code 0 = written, 1 = nothing found. */
 #include "png_write.h"
 #include "video/sms_vdp.h"           /* SMS_SCREEN_W / GG_SCREEN_W ... */
@@ -71,14 +72,14 @@ static struct {
     const char *out; uint64_t fixed, limit;
     int cx, cy, w, h; size_t n;
     uint32_t *cur, *ref, *cand, *best;
-    uint64_t run_start, best_len; size_t cand_score; bool have_ref, have_cand, have_best, written;
+    uint64_t run_start, best_len, cand_light; size_t cand_score; bool have_ref, have_cand, have_best, written;
 } g_ts;
 static void ts_close_run(uint64_t f){
     if (g_ts.have_cand && (!g_ts.have_best || f - g_ts.run_start > g_ts.best_len)){
         uint32_t *t=g_ts.best; g_ts.best=g_ts.cand; g_ts.cand=t;
         g_ts.best_len=f-g_ts.run_start; g_ts.have_best=true;
     }
-    g_ts.have_cand=false; g_ts.cand_score=0;
+    g_ts.have_cand=false; g_ts.cand_score=0; g_ts.cand_light=0;
 }
 static bool ts_write(const uint32_t *px){
     char tmp[1100]; snprintf(tmp,sizeof tmp,"%s.tmp",g_ts.out);
@@ -96,10 +97,11 @@ static int title_frame_cb(const uint32_t *fb, int w, int h){
         if (f<g_ts.fixed) return 0;
         g_ts.written=ts_write(g_ts.cur); return 1;
     }
-    size_t lit=0, ncol=0, top=0; static uint32_t cnt[4096]; memset(cnt,0,sizeof cnt);
+    size_t lit=0, ncol=0, top=0; uint64_t light=0; static uint32_t cnt[4096]; memset(cnt,0,sizeof cnt);
     for (size_t i=0;i<g_ts.n;i++){
-        uint32_t p=g_ts.cur[i];
-        if (((p>>16)&255)+((p>>8)&255)+(p&255) > 60) lit++;
+        uint32_t p=g_ts.cur[i], sum=((p>>16)&255)+((p>>8)&255)+(p&255);
+        light+=sum;
+        if (sum > 60) lit++;
         unsigned k=((p>>12)&0xF00)|((p>>8)&0xF0)|((p>>4)&0xF);
         if (!cnt[k]++) ncol++;
         if (cnt[k]>top) top=cnt[k];
@@ -111,8 +113,8 @@ static int title_frame_cb(const uint32_t *fb, int w, int h){
         if (diff*10>g_ts.n){ ts_close_run(f); g_ts.have_ref=false; }
     }
     if (!g_ts.have_ref){ memcpy(g_ts.ref,g_ts.cur,g_ts.n*4); g_ts.have_ref=true; g_ts.run_start=f; }
-    if (lit*20>=g_ts.n && ncol>=4 && (!g_ts.have_cand || content>g_ts.cand_score)){
-        memcpy(g_ts.cand,g_ts.cur,g_ts.n*4); g_ts.cand_score=content; g_ts.have_cand=true;
+    if (lit*20>=g_ts.n && ncol>=4 && (!g_ts.have_cand || content>g_ts.cand_score || (content==g_ts.cand_score && light>g_ts.cand_light))){
+        memcpy(g_ts.cand,g_ts.cur,g_ts.n*4); g_ts.cand_score=content; g_ts.cand_light=light; g_ts.have_cand=true;
     }
     if (f<g_ts.limit) return 0;
     ts_close_run(f+1);
